@@ -461,6 +461,7 @@ fn run_native_gui_inner(
 
     let ipc_proxy = event_loop.create_proxy();
     let webview_builder = wry::WebViewBuilder::new()
+        .with_initialization_script("window.__ULTRADESK_DISABLE_WEBCODECS__ = true;")
         .with_url(&config.url)
         .with_ipc_handler(move |req| {
             let body = req.into_body();

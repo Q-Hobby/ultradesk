@@ -22,6 +22,7 @@ import { WebAudioPlayerAdapter } from '../../infrastructure/audio/web-audio-play
 import { PortalHttpAdapter } from '../../infrastructure/http/portal-http.adapter';
 import { NativeIpcAdapter } from '../../infrastructure/ipc/native-ipc.adapter';
 import { LocalPreferencesStorage } from '../../infrastructure/storage/local-preferences.storage';
+import { WebCodecsVideoAdapter } from '../../infrastructure/video/webcodecs-video.adapter';
 import { UltraDeskStore } from '../store/ultradesk.store';
 
 @Injectable({ providedIn: 'root' })
@@ -31,6 +32,7 @@ export class UltraDeskSessionFacade {
   private readonly ipc = inject(NativeIpcAdapter);
   private readonly storage = inject(LocalPreferencesStorage);
   private readonly audioPlayer = inject(WebAudioPlayerAdapter);
+  private readonly videoDecoder = inject(WebCodecsVideoAdapter);
 
   private noticeTimer: ReturnType<typeof setTimeout> | null = null;
   private copyTimer: ReturnType<typeof setTimeout> | null = null;
@@ -52,6 +54,8 @@ export class UltraDeskSessionFacade {
   private lastRenderedQuality = 0;
   private frameToggle = false;
   private rawStreamSupported = true;
+  private h264WebCodecsSupported = false;
+  private lastKeyframeRequestAt = -300;
   private lastPaintAt = 0;
   private hasPaintedRemoteFrame = false;
   private frameWakeResolve: (() => void) | null = null;
@@ -121,6 +125,9 @@ export class UltraDeskSessionFacade {
       void this.refreshStatus();
     }, 120);
     void this.refresh();
+    void this.videoDecoder.detectH264Support().then((supported) => {
+      this.h264WebCodecsSupported = supported;
+    });
     this.startFrameStreamLoop();
   }
 
@@ -321,6 +328,7 @@ export class UltraDeskSessionFacade {
     this.releaseAllInputs();
     this.lastFrameVersion = 0;
     this.hasPaintedRemoteFrame = false;
+    this.videoDecoder.reset();
     void this.inputChain
       .then(() => this.http.postJson('/disconnect', {}, this.store.t('err_failed')))
       .catch(() => undefined);
@@ -748,6 +756,7 @@ export class UltraDeskSessionFacade {
     }
     this.lastFrameVersion = 0;
     this.hasPaintedRemoteFrame = false;
+    this.videoDecoder.reset();
     const screen = this.canvasEl;
     const ctx = this.canvasCtx;
     if (!screen || !ctx) {
@@ -1131,7 +1140,11 @@ export class UltraDeskSessionFacade {
           continue;
         }
 
-        const res = await this.http.fetchRawFrame(this.lastFrameVersion, 250);
+        const res = await this.http.fetchRawFrame(
+          this.lastFrameVersion,
+          250,
+          this.h264WebCodecsSupported,
+        );
         if (!res) {
           await this.waitForFrameWake(120);
           continue;
@@ -1151,11 +1164,37 @@ export class UltraDeskSessionFacade {
           continue;
         }
 
-        const { frame } = res;
         if (this.lastPaintAt > 0 && performance.now() - this.lastPaintAt < 12) {
           await this.waitNextAnimationFrame();
         }
 
+        if (res.kind === 'h264') {
+          if (!this.h264WebCodecsSupported) {
+            this.lastFrameVersion = 0;
+            continue;
+          }
+          const h264Frame = res.frame;
+          const outcome = this.videoDecoder.decode(
+            h264Frame,
+            (vf) => this.paintVideoFrame(vf, h264Frame.width, h264Frame.height),
+            () => this.fallbackFromH264(),
+          );
+          if (outcome === 'need-keyframe') {
+            const now = performance.now();
+            if (now - this.lastKeyframeRequestAt >= 300) {
+              this.lastKeyframeRequestAt = now;
+              void this.http.requestVideoKeyframe();
+            }
+            this.lastFrameVersion = h264Frame.version;
+          } else if (outcome === 'error') {
+            this.fallbackFromH264();
+          } else {
+            this.lastFrameVersion = h264Frame.version;
+          }
+          continue;
+        }
+
+        const { frame } = res;
         const screen = this.canvasEl;
         const ctx = this.canvasCtx;
         if (!screen || !ctx) {
@@ -1190,6 +1229,31 @@ export class UltraDeskSessionFacade {
         await this.waitForFrameWake(120);
       }
     }
+  }
+
+  private paintVideoFrame(vf: VideoFrame, targetW: number, targetH: number): void {
+    try {
+      const screen = this.canvasEl;
+      const ctx = this.canvasCtx;
+      if (!screen || !ctx) {
+        return;
+      }
+      if (screen.width !== targetW || screen.height !== targetH) {
+        screen.width = targetW;
+        screen.height = targetH;
+      }
+      ctx.drawImage(vf, 0, 0, targetW, targetH, 0, 0, targetW, targetH);
+      this.lastPaintAt = performance.now();
+      this.hasPaintedRemoteFrame = true;
+    } finally {
+      vf.close();
+    }
+  }
+
+  private fallbackFromH264(): void {
+    this.h264WebCodecsSupported = false;
+    this.videoDecoder.reset();
+    this.lastFrameVersion = 0;
   }
 
   private handleHostDispatchedAction(action: string, payload: unknown): void {

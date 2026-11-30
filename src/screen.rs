@@ -1009,34 +1009,36 @@ impl RGB555Screen {
 
         let (rect, src_buf_owned): (DirtyRect, Option<Cow<'_, RgbBuffer>>) = match canvas_origin {
             Some((origin_x, origin_y)) => {
-                let incremental = self.dirty_rect_since(after_version).and_then(|canvas_dirty| {
-                    let view_dirty = if canvas_dirty.is_empty() {
-                        DirtyRect::EMPTY
-                    } else {
-                        let crop_rect = DirtyRect {
-                            x: origin_x,
-                            y: origin_y,
-                            width: view_w,
-                            height: view_h,
+                let incremental = self
+                    .dirty_rect_since(after_version)
+                    .and_then(|canvas_dirty| {
+                        let view_dirty = if canvas_dirty.is_empty() {
+                            DirtyRect::EMPTY
+                        } else {
+                            let crop_rect = DirtyRect {
+                                x: origin_x,
+                                y: origin_y,
+                                width: view_w,
+                                height: view_h,
+                            };
+                            match canvas_dirty.intersect(crop_rect) {
+                                Some(clipped) => DirtyRect {
+                                    x: clipped.x - origin_x,
+                                    y: clipped.y - origin_y,
+                                    width: clipped.width,
+                                    height: clipped.height,
+                                },
+                                None => DirtyRect::EMPTY,
+                            }
                         };
-                        match canvas_dirty.intersect(crop_rect) {
-                            Some(clipped) => DirtyRect {
-                                x: clipped.x - origin_x,
-                                y: clipped.y - origin_y,
-                                width: clipped.width,
-                                height: clipped.height,
-                            },
-                            None => DirtyRect::EMPTY,
+                        if view_area > 0
+                            && view_dirty.area().saturating_mul(100) < view_area.saturating_mul(70)
+                        {
+                            Some(view_dirty)
+                        } else {
+                            None
                         }
-                    };
-                    if view_area > 0
-                        && view_dirty.area().saturating_mul(100) < view_area.saturating_mul(70)
-                    {
-                        Some(view_dirty)
-                    } else {
-                        None
-                    }
-                });
+                    });
                 let rect = incremental.unwrap_or(DirtyRect {
                     x: 0,
                     y: 0,
@@ -1538,10 +1540,11 @@ impl RGB555Screen {
         if !fields[1].is_empty() && !fields[2].is_empty() {
             let mut pixel_fields = fields[..5].to_vec();
             pixel_fields.extend(vec![Vec::new(); 6]);
-            let (applied, rgb_dirty) =
-                apply_rgb555_update_with_dirty(&mut self.canvas, &pixel_fields, |payload, size| {
-                    self.decoder.decompress(payload, size)
-                })?;
+            let (applied, rgb_dirty) = apply_rgb555_update_with_dirty(
+                &mut self.canvas,
+                &pixel_fields,
+                |payload, size| self.decoder.decompress(payload, size),
+            )?;
             count += applied;
             merge_dirty(&mut frame_dirty, rgb_dirty);
         }
@@ -2104,7 +2107,9 @@ mod tests {
         let rect_h = u32::from_le_bytes(bytes[32..36].try_into().unwrap());
         let pixels = &bytes[36..];
         assert_eq!(pixels.len(), (rect_w as usize) * (rect_h as usize) * 4);
-        (version, canvas_w, canvas_h, rect_x, rect_y, rect_w, rect_h, pixels)
+        (
+            version, canvas_w, canvas_h, rect_x, rect_y, rect_w, rect_h, pixels,
+        )
     }
 
     #[test]

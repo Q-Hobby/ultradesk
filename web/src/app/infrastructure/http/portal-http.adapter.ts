@@ -6,6 +6,8 @@ import { parseSessionSnapshot } from '../parsers/session-snapshot.parser';
 const VIEWER_TOKEN = '__TOKEN__';
 const UDFR_MAGIC = 0x52464455;
 const UDFR_HEADER_BYTES = 36;
+const UDHV_MAGIC = 0x56484455;
+const UDHV_HEADER_BYTES = 36;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -28,8 +30,19 @@ export interface RawFramePayload {
   readonly rgba: Uint8ClampedArray<ArrayBuffer>;
 }
 
+export interface H264FramePayload {
+  readonly version: number;
+  readonly width: number;
+  readonly height: number;
+  readonly seq: number;
+  readonly isKeyframe: boolean;
+  readonly avcc: Uint8Array<ArrayBuffer>;
+  readonly sample: Uint8Array<ArrayBuffer>;
+}
+
 export type RawFrameFetchResult =
   | { readonly kind: 'frame'; readonly frame: RawFramePayload }
+  | { readonly kind: 'h264'; readonly frame: H264FramePayload }
   | { readonly kind: 'not-modified'; readonly version: number }
   | { readonly kind: 'idle' }
   | { readonly kind: 'unsupported' };
@@ -68,6 +81,42 @@ function parseRawFramePayload(buf: ArrayBuffer): RawFramePayload | null {
     rectW,
     rectH,
     rgba,
+  };
+}
+
+export function parseH264FramePayload(buf: ArrayBuffer): H264FramePayload | null {
+  if (buf.byteLength < UDHV_HEADER_BYTES) {
+    return null;
+  }
+  const view = new DataView(buf);
+  if (view.getUint32(0, true) !== UDHV_MAGIC) {
+    return null;
+  }
+  const version = Number(view.getBigUint64(4, true));
+  const width = view.getUint32(12, true);
+  const height = view.getUint32(16, true);
+  const seq = view.getUint32(20, true);
+  const flags = view.getUint32(24, true);
+  const avccLen = view.getUint32(28, true);
+  const sampleLen = view.getUint32(32, true);
+  if (
+    width === 0 ||
+    height === 0 ||
+    sampleLen === 0 ||
+    UDHV_HEADER_BYTES + avccLen + sampleLen !== buf.byteLength
+  ) {
+    return null;
+  }
+  const avcc = new Uint8Array(buf, UDHV_HEADER_BYTES, avccLen);
+  const sample = new Uint8Array(buf, UDHV_HEADER_BYTES + avccLen, sampleLen);
+  return {
+    version,
+    width,
+    height,
+    seq,
+    isKeyframe: (flags & 1) !== 0,
+    avcc,
+    sample,
   };
 }
 
@@ -159,15 +208,19 @@ export class PortalHttpAdapter {
   async fetchRawFrame(
     lastFrameVersion: number,
     waitMs: number,
+    allowH264 = false,
   ): Promise<RawFrameFetchResult | null> {
     try {
-      const response = await fetch(`/frame.raw?v=${lastFrameVersion}&wait=${waitMs}`, {
-        cache: 'no-store',
-        headers: {
-          'X-Viewer-Token': VIEWER_TOKEN,
+      const response = await fetch(
+        `/frame.raw?v=${lastFrameVersion}&wait=${waitMs}${allowH264 ? '&codecs=h264' : ''}`,
+        {
+          cache: 'no-store',
+          headers: {
+            'X-Viewer-Token': VIEWER_TOKEN,
+          },
+          signal: AbortSignal.timeout(3000),
         },
-        signal: AbortSignal.timeout(3000),
-      });
+      );
       if (response.status === 404) {
         return { kind: 'unsupported' };
       }
@@ -184,12 +237,31 @@ export class PortalHttpAdapter {
       }
       if (response.status === 200) {
         const buf = await response.arrayBuffer();
-        const frame = parseRawFramePayload(buf);
-        return frame ? { kind: 'frame', frame } : null;
+        if (buf.byteLength < 4) {
+          return null;
+        }
+        const magic = new DataView(buf).getUint32(0, true);
+        if (magic === UDFR_MAGIC) {
+          const frame = parseRawFramePayload(buf);
+          return frame ? { kind: 'frame', frame } : null;
+        }
+        if (magic === UDHV_MAGIC) {
+          const frame = parseH264FramePayload(buf);
+          return frame ? { kind: 'h264', frame } : null;
+        }
+        return null;
       }
       return null;
     } catch {
       return null;
+    }
+  }
+
+  async requestVideoKeyframe(): Promise<void> {
+    try {
+      await this.postJson('/video/keyframe', {});
+    } catch {
+      void 0;
     }
   }
 }

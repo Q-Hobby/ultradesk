@@ -22,13 +22,14 @@ use crate::protocol::{
     REGISTRATION_PASSWORD,
 };
 use crate::screen::{
-    desktop_size_from_login, DisplayLayout, MonitorSelection, RGB555Screen, ZstdDictionaryDecoder,
+    desktop_size_from_login, DisplayLayout, MonitorSelection, RGB555Screen, RgbBuffer,
+    ZstdDictionaryDecoder,
 };
 use crate::server::encode_base64;
 use image::ImageEncoder;
 use native_tls::{TlsConnector, TlsStream};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
@@ -757,6 +758,10 @@ fn default_ui_language() -> String {
     "en".to_string()
 }
 
+fn default_video_codec() -> String {
+    "tile".to_string()
+}
+
 impl Default for SavedCredentials {
     fn default() -> Self {
         Self {
@@ -846,6 +851,30 @@ pub fn save_credentials(creds: &SavedCredentials) -> Result<(), String> {
     save_credentials_to(&credentials_file_path(), creds)
 }
 
+pub fn is_loopback_partner_target(partner_id: &str) -> bool {
+    let trimmed = partner_id.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let without_scheme = if trimmed.len() >= 6 && trimmed[..6].eq_ignore_ascii_case("lan://") {
+        &trimmed[6..]
+    } else {
+        trimmed
+    };
+    let host_port = without_scheme.split('/').next().unwrap_or("");
+    let host = if let Some(rest) = host_port.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    host.parse::<std::net::IpAddr>()
+        .map(|ip| ip.is_loopback())
+        .unwrap_or(false)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionState {
     pub state: String,
@@ -924,6 +953,8 @@ pub struct SessionState {
     pub e2e_cipher: String,
     #[serde(default)]
     pub e2e_fingerprint: String,
+    #[serde(default = "default_video_codec")]
+    pub video_codec: String,
     #[serde(default)]
     pub update_status: crate::updater::UpdateStatusSnapshot,
 }
@@ -983,6 +1014,7 @@ impl Default for SessionState {
             e2e_enabled: false,
             e2e_cipher: String::new(),
             e2e_fingerprint: String::new(),
+            video_codec: default_video_codec(),
             update_status: crate::updater::UpdateStatusSnapshot::default(),
         }
     }
@@ -1013,6 +1045,11 @@ pub struct ControlSessionInner {
     pub e2e_policy: crate::e2e::E2eChannelPolicy,
     pub update_engine: Arc<crate::updater::UpdateEngine>,
     pub credentials_path: PathBuf,
+    pub h264_decoder: crate::video::H264Decoder,
+    pub h264_webcodecs_enabled: bool,
+    pub h264_ring: VecDeque<(u64, crate::video::H264VideoFrame)>,
+    pub latest_frame_is_h264: bool,
+    pub h264_canvas_synced_version: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1146,6 +1183,11 @@ impl ControlSession {
             e2e_policy: crate::e2e::E2eChannelPolicy::OpportunisticInternet,
             update_engine,
             credentials_path,
+            h264_decoder: crate::video::H264Decoder::new(),
+            h264_webcodecs_enabled: false,
+            h264_ring: VecDeque::with_capacity(32),
+            latest_frame_is_h264: false,
+            h264_canvas_synced_version: 1,
         };
         Self::sync_state_fields(&mut inner);
         Self {
@@ -1163,16 +1205,180 @@ impl ControlSession {
         cvar.notify_all();
     }
 
+    fn reset_h264_session_state(inner: &mut ControlSessionInner) {
+        inner.h264_decoder.reset();
+        inner.h264_ring.clear();
+        inner.latest_frame_is_h264 = false;
+        inner.h264_canvas_synced_version = inner.screen.version;
+        inner.state.video_codec = default_video_codec();
+    }
+
+    fn ensure_h264_canvas_synced(inner: &mut ControlSessionInner) {
+        if !inner.latest_frame_is_h264 || inner.h264_canvas_synced_version == inner.screen.version {
+            return;
+        }
+        let Some(kf_idx) = inner
+            .h264_ring
+            .iter()
+            .rposition(|(_, f)| f.is_keyframe && !f.avcc.is_empty())
+        else {
+            return;
+        };
+
+        let mut decoded_rgb24: Option<(u32, u32, Vec<u8>)> = None;
+        let mut synced_ok = false;
+
+        let kf_ver = inner.h264_ring[kf_idx].0;
+        let can_incremental = inner.h264_canvas_synced_version >= kf_ver
+            && inner
+                .h264_ring
+                .iter()
+                .find(|(v, _)| *v > inner.h264_canvas_synced_version)
+                .is_some_and(|(v, _)| *v == inner.h264_canvas_synced_version + 1);
+
+        if can_incremental {
+            let mut prev_v = inner.h264_canvas_synced_version;
+            let mut ok = true;
+            for (ver, frame) in inner
+                .h264_ring
+                .iter()
+                .filter(|(v, _)| *v > inner.h264_canvas_synced_version)
+            {
+                if *ver != prev_v + 1 {
+                    ok = false;
+                    break;
+                }
+                match inner.h264_decoder.decode_to_rgb24(frame) {
+                    Ok(rgb24) => {
+                        decoded_rgb24 = Some((frame.width, frame.height, rgb24));
+                        prev_v = *ver;
+                    }
+                    Err(_) => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if ok {
+                synced_ok = decoded_rgb24.is_some();
+            }
+        }
+
+        if !synced_ok {
+            decoded_rgb24 = None;
+            inner.h264_decoder.reset();
+            for (_, frame) in inner.h264_ring.iter().skip(kf_idx) {
+                match inner.h264_decoder.decode_to_rgb24(frame) {
+                    Ok(rgb24) => {
+                        decoded_rgb24 = Some((frame.width, frame.height, rgb24));
+                    }
+                    Err(_) => {
+                        decoded_rgb24 = None;
+                        break;
+                    }
+                }
+            }
+        }
+
+        if let Some((w, h, rgb24)) = decoded_rgb24 {
+            if rgb24.len() == (w as usize) * (h as usize) * 3 {
+                inner.screen.canvas.width = w;
+                inner.screen.canvas.height = h;
+                inner.screen.canvas.pixels = rgb24;
+                inner.screen.cached_jpeg = None;
+                inner.screen.cached_bmp = None;
+                inner.screen.cached_png = None;
+                inner.h264_canvas_synced_version = inner.screen.version;
+            }
+        }
+    }
+
+    fn build_raw_frame_response(
+        guard: &mut ControlSessionInner,
+        after_version: u64,
+        allow_h264: bool,
+    ) -> RawFrameStatus {
+        if allow_h264
+            && guard.latest_frame_is_h264
+            && matches!(guard.screen.monitor_selection, MonitorSelection::All)
+        {
+            let latest_kf = guard
+                .h264_ring
+                .iter()
+                .rev()
+                .find(|(v, f)| *v > after_version && f.is_keyframe && !f.avcc.is_empty());
+            let next_sequential = if after_version > 0 {
+                guard
+                    .h264_ring
+                    .iter()
+                    .find(|(v, _)| *v == after_version + 1)
+                    .filter(|(v, _)| {
+                        !latest_kf.is_some_and(|(kf_v, _)| {
+                            *kf_v > *v && kf_v.saturating_sub(after_version) > 8
+                        })
+                    })
+            } else {
+                None
+            };
+
+            if let Some((ver, frame)) = next_sequential.or(latest_kf) {
+                let payload = crate::video::encode_udhv_portal_frame(*ver, frame);
+                return RawFrameStatus::Frame {
+                    version: *ver,
+                    payload,
+                };
+            }
+
+            if guard.login_acknowledged && guard.e2e.is_enabled() {
+                let cap_pkt = crate::video::encode_video_cap_packet(true, true);
+                let _ = Self::dispatch_payload(guard, &cap_pkt, false, None);
+            }
+        }
+
+        Self::ensure_h264_canvas_synced(guard);
+        let (version, payload) = guard.screen.encode_raw_rgba_since(after_version);
+        RawFrameStatus::Frame { version, payload }
+    }
+
+    pub fn set_viewer_video_capabilities(&self, h264_webcodecs: bool) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let changed = guard.h264_webcodecs_enabled != h264_webcodecs;
+        guard.h264_webcodecs_enabled = h264_webcodecs;
+        if changed && guard.login_acknowledged && guard.e2e.is_enabled() {
+            let cap_pkt = crate::video::encode_video_cap_packet(
+                h264_webcodecs || crate::video::H264Decoder::is_available(),
+                h264_webcodecs && guard.latest_frame_is_h264,
+            );
+            let _ = Self::dispatch_payload(&mut guard, &cap_pkt, false, None);
+        }
+    }
+
+    pub fn request_video_keyframe(&self) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.login_acknowledged && guard.e2e.is_enabled() {
+            let cap_pkt = crate::video::encode_video_cap_packet(true, true);
+            let _ = Self::dispatch_payload(&mut guard, &cap_pkt, false, None);
+        }
+    }
+
     pub fn wait_raw_frame_since(&self, after_version: u64, max_wait: Duration) -> RawFrameStatus {
+        self.wait_raw_frame_since_with_codecs(after_version, max_wait, false)
+    }
+
+    pub fn wait_raw_frame_since_with_codecs(
+        &self,
+        after_version: u64,
+        max_wait: Duration,
+        allow_h264: bool,
+    ) -> RawFrameStatus {
         let start_gen = self.generation.load(Ordering::SeqCst);
         {
-            let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if guard.frames_applied == 0 {
                 return RawFrameStatus::Idle;
             }
             if guard.screen.version != after_version {
-                let (version, payload) = guard.screen.encode_raw_rgba_since(after_version);
-                return RawFrameStatus::Frame { version, payload };
+                return Self::build_raw_frame_response(&mut guard, after_version, allow_h264);
             }
             if max_wait.is_zero() || self.stop_flag.load(Ordering::SeqCst) {
                 return RawFrameStatus::NotModified(guard.screen.version);
@@ -1190,15 +1396,14 @@ impl ControlSession {
             .unwrap_or_else(|e| e.into_inner());
         drop(_ver);
 
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if guard.frames_applied == 0 {
             return RawFrameStatus::Idle;
         }
         if guard.screen.version == after_version {
             return RawFrameStatus::NotModified(guard.screen.version);
         }
-        let (version, payload) = guard.screen.encode_raw_rgba_since(after_version);
-        RawFrameStatus::Frame { version, payload }
+        Self::build_raw_frame_response(&mut guard, after_version, allow_h264)
     }
 
     pub fn snapshot(&self) -> SessionState {
@@ -1218,7 +1423,8 @@ impl ControlSession {
 
     pub fn png_frame_versioned(&self) -> Result<(u64, Vec<u8>), String> {
         let (ver, view) = {
-            let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            Self::ensure_h264_canvas_synced(&mut guard);
             if let Some((v, ref bytes)) = guard.screen.cached_png {
                 if v == guard.screen.version {
                     return Ok((v, bytes.clone()));
@@ -1249,7 +1455,8 @@ impl ControlSession {
     pub fn jpeg_frame_versioned(&self, quality: u8) -> Result<(u64, Vec<u8>), String> {
         let q = quality.clamp(1, 100);
         let (ver, view) = {
-            let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            Self::ensure_h264_canvas_synced(&mut guard);
             if let Some((v, cached_q, ref bytes)) = guard.screen.cached_jpeg {
                 if v == guard.screen.version && cached_q == q {
                     return Ok((v, bytes.clone()));
@@ -1270,6 +1477,7 @@ impl ControlSession {
 
     pub fn bmp_frame_versioned(&self) -> (u64, Vec<u8>) {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        Self::ensure_h264_canvas_synced(&mut guard);
         guard.screen.get_or_encode_bmp()
     }
 
@@ -1638,6 +1846,7 @@ impl ControlSession {
                 }
                 Err(err) => {
                     guard.login_acknowledged = false;
+                    Self::reset_h264_session_state(&mut guard);
                     guard.state.state = "disconnected".to_string();
                     guard.state.error = Some(err.clone());
                     guard.state.last_message = err;
@@ -1650,6 +1859,7 @@ impl ControlSession {
         } else if crate::e2e::is_e2e_frame(payload) {
             let msg = "Unexpected E2E encrypted packet before handshake".to_string();
             guard.login_acknowledged = false;
+            Self::reset_h264_session_state(&mut guard);
             guard.state.state = "disconnected".to_string();
             guard.state.error = Some(msg.clone());
             guard.state.last_message = msg;
@@ -1668,6 +1878,7 @@ impl ControlSession {
                 if kind == 22 {
                     let msg = "Sai mật khẩu (Wrong Password)".to_string();
                     guard.login_acknowledged = false;
+                    Self::reset_h264_session_state(&mut guard);
                     guard.state.state = "disconnected".to_string();
                     guard.state.error = Some(msg.clone());
                     guard.state.last_message = msg;
@@ -1679,6 +1890,7 @@ impl ControlSession {
                 if kind == 27 {
                     let msg = "Đối tác đã từ chối hoặc ngắt kết nối".to_string();
                     guard.login_acknowledged = false;
+                    Self::reset_h264_session_state(&mut guard);
                     guard.state.state = "disconnected".to_string();
                     guard.state.error = Some(msg.clone());
                     guard.state.last_message = msg;
@@ -1703,6 +1915,7 @@ impl ControlSession {
                                 Err(err) => {
                                     guard.e2e = crate::e2e::E2eNegotiationState::Disabled;
                                     guard.login_acknowledged = false;
+                                    Self::reset_h264_session_state(&mut guard);
                                     guard.state.state = "disconnected".to_string();
                                     guard.state.error = Some(err.clone());
                                     guard.state.last_message = err;
@@ -1743,11 +1956,19 @@ impl ControlSession {
                         guard.screen = new_screen;
                         guard.login_acknowledged = true;
                         guard.outbound_queue.clear();
+                        Self::reset_h264_session_state(&mut guard);
                         let should_seed_clip = guard.clipboard.auto_sync_system;
                         if let Ok(pkt48) =
                             encode_byte_array_fields(&[&[48u8][..], &[effective_bs as u8][..]])
                         {
                             let _ = Self::dispatch_payload(&mut guard, &pkt48, false, None);
+                        }
+                        if guard.e2e.is_enabled()
+                            && (guard.h264_webcodecs_enabled
+                                || crate::video::H264Decoder::is_available())
+                        {
+                            let cap_pkt = crate::video::encode_video_cap_packet(true, false);
+                            let _ = Self::dispatch_payload(&mut guard, &cap_pkt, false, None);
                         }
                         let _ = Self::dispatch_payload(&mut guard, b"17", false, None);
                         guard.state.state = "connected".to_string();
@@ -1786,15 +2007,111 @@ impl ControlSession {
                     return;
                 }
 
+                if kind == crate::video::PACKET_VIDEO_H264 {
+                    if !guard.login_acknowledged || !guard.e2e.is_enabled() {
+                        return;
+                    }
+                    let _ = Self::dispatch_payload(&mut guard, b"18", false, None);
+                    match crate::video::decode_video_h264_packet(&fields) {
+                        Ok(h264_frame) => {
+                            guard.frames_applied += 1;
+                            guard.rectangles_applied += 1;
+                            let ver = guard.screen.version.wrapping_add(1);
+                            guard.screen.reset_version(ver);
+                            guard.screen.cached_jpeg = None;
+                            guard.screen.cached_bmp = None;
+                            guard.screen.cached_png = None;
+                            if guard.screen.canvas.width != h264_frame.width
+                                || guard.screen.canvas.height != h264_frame.height
+                            {
+                                guard.screen.canvas =
+                                    RgbBuffer::new(h264_frame.width, h264_frame.height);
+                            }
+                            if h264_frame.is_keyframe {
+                                guard.h264_ring.clear();
+                            }
+                            if guard.h264_ring.len() >= 32 {
+                                guard.h264_ring.pop_front();
+                            }
+                            guard.h264_ring.push_back((ver, h264_frame.clone()));
+                            guard.latest_frame_is_h264 = true;
+                            guard.state.video_codec = "h264".to_string();
+
+                            if !guard.h264_webcodecs_enabled {
+                                match guard.h264_decoder.decode_to_rgb24(&h264_frame) {
+                                    Ok(rgb24) => {
+                                        if rgb24.len()
+                                            == (h264_frame.width as usize)
+                                                * (h264_frame.height as usize)
+                                                * 3
+                                        {
+                                            guard.screen.canvas.width = h264_frame.width;
+                                            guard.screen.canvas.height = h264_frame.height;
+                                            guard.screen.canvas.pixels = rgb24;
+                                            guard.h264_canvas_synced_version = ver;
+                                        }
+                                    }
+                                    Err(_) => {
+                                        let cap_pkt =
+                                            crate::video::encode_video_cap_packet(true, true);
+                                        let _ = Self::dispatch_payload(
+                                            &mut guard, &cap_pkt, false, None,
+                                        );
+                                    }
+                                }
+                            }
+
+                            guard.state.last_message = format!(
+                                "H.264 frame #{} (seq={}{})",
+                                guard.frames_applied,
+                                h264_frame.seq,
+                                if h264_frame.is_keyframe { ", IDR" } else { "" }
+                            );
+                            Self::sync_state_fields(&mut guard);
+                            self.notify_frame_version(ver);
+                            return;
+                        }
+                        Err(err) => {
+                            guard.state.last_message = format!("H.264 decode warning: {}", err);
+                            Self::sync_state_fields(&mut guard);
+                            return;
+                        }
+                    }
+                }
+
                 if kind == 1 && fields.len() == 11 {
                     if !guard.login_acknowledged {
                         return;
+                    }
+                    let is_full_frame_rect = fields[1].len() == 8
+                        && fields[5].is_empty()
+                        && fields[9].is_empty()
+                        && fields[10].is_empty()
+                        && {
+                            let x = i16::from_le_bytes([fields[1][0], fields[1][1]]);
+                            let y = i16::from_le_bytes([fields[1][2], fields[1][3]]);
+                            let w = i16::from_le_bytes([fields[1][4], fields[1][5]]);
+                            let h = i16::from_le_bytes([fields[1][6], fields[1][7]]);
+                            x == 0
+                                && y == 0
+                                && w as u32 == guard.screen.canvas.width
+                                && h as u32 == guard.screen.canvas.height
+                        };
+                    if guard.latest_frame_is_h264
+                        && guard.h264_canvas_synced_version != guard.screen.version
+                        && !is_full_frame_rect
+                    {
+                        Self::ensure_h264_canvas_synced(&mut guard);
                     }
                     let prev_ver = guard.screen.version;
                     match guard.screen.apply(&fields) {
                         Ok(applied) => {
                             guard.frames_applied += 1;
                             guard.rectangles_applied += applied;
+                            guard.latest_frame_is_h264 = false;
+                            guard.h264_ring.clear();
+                            guard.state.video_codec = default_video_codec();
+                            guard.h264_canvas_synced_version = guard.screen.version;
                             let _ = Self::dispatch_payload(&mut guard, b"18", false, None);
                             guard.state.last_message =
                                 format!("Frame #{} ({} rects)", guard.frames_applied, applied);
@@ -2089,6 +2406,9 @@ impl ControlSession {
         remember: bool,
     ) -> Result<(), String> {
         let cleaned_id: String = partner_id.chars().filter(|c| !c.is_whitespace()).collect();
+        if is_loopback_partner_target(&cleaned_id) {
+            return Ok(());
+        }
         let cleaned_pass = password.trim().to_string();
         let creds_path = {
             let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -2247,6 +2567,7 @@ impl ControlSession {
             guard.rectangles_applied = 0;
             guard.outbound_queue.clear();
             guard.login_acknowledged = false;
+            Self::reset_h264_session_state(&mut guard);
             guard.e2e = crate::e2e::E2eNegotiationState::Disabled;
             guard.e2e_policy = e2e_channel_policy_for_target(partner_id);
             guard.files.reset_for_new_session();
@@ -2275,6 +2596,7 @@ impl ControlSession {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.login_acknowledged = false;
         guard.outbound_queue.clear();
+        Self::reset_h264_session_state(&mut guard);
         guard.e2e = crate::e2e::E2eNegotiationState::Disabled;
         guard.files.reset_for_new_session();
         guard.audio.clear();
@@ -3078,6 +3400,44 @@ mod tests {
         for entry in &creds.saved_remotes {
             assert!(entry.password.is_empty());
         }
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_loopback_partner_targets_are_never_saved_to_credentials() {
+        assert!(is_loopback_partner_target("lan://127.0.0.1:5938"));
+        assert!(is_loopback_partner_target("LAN://127.0.0.2:41234"));
+        assert!(is_loopback_partner_target("lan://localhost:5938"));
+        assert!(is_loopback_partner_target("lan://[::1]:5938"));
+        assert!(!is_loopback_partner_target("lan://192.168.1.50:5938"));
+        assert!(!is_loopback_partner_target("211840242"));
+
+        let temp_dir = std::env::temp_dir().join(format!(
+            "ultradesk-loopback-creds-test-{}-{}",
+            std::process::id(),
+            random_digits(8)
+        ));
+        let temp_path = temp_dir.join("credentials.json");
+        let session = ControlSession::new();
+        {
+            let mut guard = session.inner.lock().unwrap();
+            guard.credentials_path = temp_path.clone();
+        }
+        session
+            .update_saved_credentials("211840242", "real_pass", true)
+            .unwrap();
+        session
+            .update_saved_credentials("lan://127.0.0.1:38639", "bench_pass", true)
+            .unwrap();
+        session
+            .update_saved_credentials("lan://localhost:5938", "bench_pass", true)
+            .unwrap();
+
+        let creds = load_saved_credentials_from(&temp_path);
+        assert_eq!(creds.partner_id, "211840242");
+        assert_eq!(creds.password, "real_pass");
+        assert_eq!(creds.saved_remotes.len(), 1);
+        assert_eq!(creds.saved_remotes[0].partner_id, "211840242");
         let _ = fs::remove_dir_all(&temp_dir);
     }
 }

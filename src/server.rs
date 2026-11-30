@@ -1020,7 +1020,17 @@ pub(crate) fn handle_http_client_with_options(
                     .and_then(|s| s.parse::<u64>().ok())
                     .unwrap_or(0)
                     .min(500);
-                match session.wait_raw_frame_since(after_v, Duration::from_millis(wait_ms)) {
+                let allow_h264 = query
+                    .get("codecs")
+                    .is_some_and(|c| c.split(',').any(|t| t.trim().eq_ignore_ascii_case("h264")));
+                if allow_h264 {
+                    session.set_viewer_video_capabilities(true);
+                }
+                match session.wait_raw_frame_since_with_codecs(
+                    after_v,
+                    Duration::from_millis(wait_ms),
+                    allow_h264,
+                ) {
                     crate::session::RawFrameStatus::Idle => {
                         let v_str = session.frame_version().to_string();
                         write_http_response(
@@ -1292,6 +1302,10 @@ pub(crate) fn handle_http_client_with_options(
                         keep_alive,
                     ),
                 }
+            }
+            ("POST", "/video/keyframe") => {
+                session.request_video_keyframe();
+                write_json_response(&mut stream, 200, &json!({ "ok": true }), keep_alive)
             }
             ("POST", "/clipboard") => {
                 let req: ClipboardUpdateRequest = serde_json::from_slice(&body).unwrap_or_default();
@@ -1914,7 +1928,8 @@ mod tests {
         assert!(st_unauth.starts_with("HTTP/1.1 401 Unauthorized"));
 
         let t0 = std::time::Instant::now();
-        let (st_idle, hdr_idle, body_idle) = raw_http_get(port, "/frame.raw?v=0&wait=500", Some(&token));
+        let (st_idle, hdr_idle, body_idle) =
+            raw_http_get(port, "/frame.raw?v=0&wait=500", Some(&token));
         assert!(st_idle.starts_with("HTTP/1.1 204 No Content"));
         assert!(hdr_idle.contains("X-Frame-Version: 1"));
         assert!(body_idle.is_empty());
@@ -1936,15 +1951,30 @@ mod tests {
         assert_eq!(&body_full[0..4], b"UDFR");
         let ver1 = u64::from_le_bytes(body_full[4..12].try_into().unwrap());
         assert!(hdr_full.contains(&format!("X-Frame-Version: {}", ver1)));
-        assert_eq!(u32::from_le_bytes(body_full[12..16].try_into().unwrap()), 64);
-        assert_eq!(u32::from_le_bytes(body_full[16..20].try_into().unwrap()), 48);
-        assert_eq!(u32::from_le_bytes(body_full[28..32].try_into().unwrap()), 64);
-        assert_eq!(u32::from_le_bytes(body_full[32..36].try_into().unwrap()), 48);
+        assert_eq!(
+            u32::from_le_bytes(body_full[12..16].try_into().unwrap()),
+            64
+        );
+        assert_eq!(
+            u32::from_le_bytes(body_full[16..20].try_into().unwrap()),
+            48
+        );
+        assert_eq!(
+            u32::from_le_bytes(body_full[28..32].try_into().unwrap()),
+            64
+        );
+        assert_eq!(
+            u32::from_le_bytes(body_full[32..36].try_into().unwrap()),
+            48
+        );
         assert_eq!(body_full.len(), 36 + 64 * 48 * 4);
         assert_eq!(&body_full[36..40], &[255, 0, 0, 255]);
 
-        let (st_304, hdr_304, body_304) =
-            raw_http_get(port, &format!("/frame.raw?v={}&wait=50", ver1), Some(&token));
+        let (st_304, hdr_304, body_304) = raw_http_get(
+            port,
+            &format!("/frame.raw?v={}&wait=50", ver1),
+            Some(&token),
+        );
         assert!(st_304.starts_with("HTTP/1.1 304 Not Modified"));
         assert!(hdr_304.contains(&format!("X-Frame-Version: {}", ver1)));
         assert!(body_304.is_empty());
@@ -1956,8 +1986,11 @@ mod tests {
         });
 
         let wait_start = std::time::Instant::now();
-        let (st_wake, _, body_wake) =
-            raw_http_get(port, &format!("/frame.raw?v={}&wait=500", ver1), Some(&token));
+        let (st_wake, _, body_wake) = raw_http_get(
+            port,
+            &format!("/frame.raw?v={}&wait=500", ver1),
+            Some(&token),
+        );
         let wake_elapsed = wait_start.elapsed();
         bg_thread.join().unwrap();
 
@@ -1971,8 +2004,14 @@ mod tests {
         let ver2 = u64::from_le_bytes(body_wake[4..12].try_into().unwrap());
         assert_eq!(ver2, ver1 + 1);
         assert_eq!(u32::from_le_bytes(body_wake[20..24].try_into().unwrap()), 8);
-        assert_eq!(u32::from_le_bytes(body_wake[24..28].try_into().unwrap()), 10);
-        assert_eq!(u32::from_le_bytes(body_wake[28..32].try_into().unwrap()), 12);
+        assert_eq!(
+            u32::from_le_bytes(body_wake[24..28].try_into().unwrap()),
+            10
+        );
+        assert_eq!(
+            u32::from_le_bytes(body_wake[28..32].try_into().unwrap()),
+            12
+        );
         assert_eq!(u32::from_le_bytes(body_wake[32..36].try_into().unwrap()), 6);
         assert_eq!(body_wake.len(), 36 + 12 * 6 * 4);
         assert_eq!(&body_wake[36..40], &[0, 255, 0, 255]);
@@ -1988,6 +2027,185 @@ mod tests {
         disc_thread.join().unwrap();
         assert_eq!(status, crate::session::RawFrameStatus::NotModified(ver2));
         assert!(disc_elapsed < Duration::from_millis(150));
+
+        shutdown.store(true, Ordering::SeqCst);
+        let _ = handle.join();
+    }
+
+    fn raw_http_post_json(
+        port: u16,
+        path: &str,
+        token: Option<&str>,
+        json_body: &str,
+    ) -> (String, String, Vec<u8>) {
+        let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let auth_hdr = match token {
+            Some(t) => format!("X-Viewer-Token: {}\r\n", t),
+            None => String::new(),
+        };
+        let req = format!(
+            "POST {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n{}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            path,
+            port,
+            auth_hdr,
+            json_body.len(),
+            json_body
+        );
+        s.write_all(req.as_bytes()).unwrap();
+        let mut buf = Vec::new();
+        s.read_to_end(&mut buf).unwrap();
+        let sep = buf.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let head = String::from_utf8_lossy(&buf[..sep]).to_string();
+        let status_line = head.lines().next().unwrap_or_default().to_string();
+        (status_line, head, buf[sep + 4..].to_vec())
+    }
+
+    #[test]
+    fn test_frame_raw_h264_udhv_udfr_fallback_and_keyframe_endpoint() {
+        let Some(mut encoder) = crate::video::H264Encoder::new() else {
+            return;
+        };
+        let session = ControlSession::new();
+        let (portal, listener) = PortalServer::bind("127.0.0.1", 0, session.clone(), None).unwrap();
+        let port = portal.port;
+        let token = portal.viewer_token.clone();
+        let shutdown = portal.shutdown.clone();
+        let handle = portal.spawn(listener);
+
+        let nonce = "12345678";
+        let pass = "secret";
+        let (offer_wire, offer_state) =
+            crate::e2e::create_viewer_offer_for_password(nonce, pass, "");
+        let derived = crate::e2e::derive_e2e_temp_secret(nonce, pass);
+        let (answer_bytes, mut host_cipher) =
+            crate::e2e::accept_viewer_offer_on_host(&offer_wire, nonce, &derived).unwrap();
+        {
+            let mut guard = session.inner.lock().unwrap();
+            guard.e2e_policy = crate::e2e::E2eChannelPolicy::MandatoryLan;
+            guard.e2e = offer_state;
+        }
+        let init_pkt = crate::protocol::encode_byte_array_fields(&[
+            &[0u8][..],
+            &320i32.to_le_bytes()[..],
+            &240i32.to_le_bytes()[..],
+            &answer_bytes[..],
+        ])
+        .unwrap();
+        session.handle_session_payload(&init_pkt);
+
+        let (st_unauth, _, _) = raw_http_post_json(port, "/video/keyframe", None, "{}");
+        assert!(st_unauth.starts_with("HTTP/1.1 401 Unauthorized"));
+
+        let green_rgb555: Vec<u8> = std::iter::repeat_n(0x03E0u16.to_le_bytes(), 320 * 240)
+            .flatten()
+            .collect();
+        let kf = encoder
+            .encode_rgb555(&green_rgb555, 320, 240, 1800)
+            .unwrap();
+        assert!(kf.is_keyframe);
+        let kf_pkt = crate::video::encode_video_h264_packet(&kf).unwrap();
+        session.handle_session_payload(&host_cipher.seal(&kf_pkt, false));
+
+        let (st_udhv1, hdr_udhv1, body_udhv1) =
+            raw_http_get(port, "/frame.raw?v=0&codecs=h264", Some(&token));
+        assert!(st_udhv1.starts_with("HTTP/1.1 200 OK"));
+        assert_eq!(&body_udhv1[0..4], crate::video::UDHV_MAGIC);
+        let ver1 = u64::from_le_bytes(body_udhv1[4..12].try_into().unwrap());
+        assert!(hdr_udhv1.contains(&format!("X-Frame-Version: {}", ver1)));
+        assert_eq!(
+            u32::from_le_bytes(body_udhv1[12..16].try_into().unwrap()),
+            320
+        );
+        assert_eq!(
+            u32::from_le_bytes(body_udhv1[16..20].try_into().unwrap()),
+            240
+        );
+        assert_eq!(
+            u32::from_le_bytes(body_udhv1[24..28].try_into().unwrap()),
+            1
+        );
+        let avcc_len = u32::from_le_bytes(body_udhv1[28..32].try_into().unwrap()) as usize;
+        let sample_len = u32::from_le_bytes(body_udhv1[32..36].try_into().unwrap()) as usize;
+        assert!(avcc_len > 0 && sample_len > 0);
+        assert_eq!(
+            body_udhv1.len(),
+            crate::video::UDHV_HEADER_BYTES + avcc_len + sample_len
+        );
+
+        let (st_status, _, body_status) = raw_http_get(port, "/status", Some(&token));
+        assert!(st_status.starts_with("HTTP/1.1 200 OK"));
+        let status_json: serde_json::Value = serde_json::from_slice(&body_status).unwrap();
+        assert_eq!(status_json["video_codec"], "h264");
+
+        let blue_rgb555: Vec<u8> = std::iter::repeat_n(0x001Fu16.to_le_bytes(), 320 * 240)
+            .flatten()
+            .collect();
+        let pf = encoder.encode_rgb555(&blue_rgb555, 320, 240, 1800).unwrap();
+        assert!(!pf.is_keyframe);
+        let pf_pkt = crate::video::encode_video_h264_packet(&pf).unwrap();
+        session.handle_session_payload(&host_cipher.seal(&pf_pkt, false));
+
+        let (st_udhv2, _, body_udhv2) = raw_http_get(
+            port,
+            &format!("/frame.raw?v={}&codecs=h264", ver1),
+            Some(&token),
+        );
+        assert!(st_udhv2.starts_with("HTTP/1.1 200 OK"));
+        assert_eq!(&body_udhv2[0..4], crate::video::UDHV_MAGIC);
+        let ver2 = u64::from_le_bytes(body_udhv2[4..12].try_into().unwrap());
+        assert_eq!(ver2, ver1 + 1);
+        assert_eq!(
+            u32::from_le_bytes(body_udhv2[24..28].try_into().unwrap()),
+            0
+        );
+
+        let (st_udfr, _, body_udfr) = raw_http_get(port, "/frame.raw?v=0", Some(&token));
+        assert!(st_udfr.starts_with("HTTP/1.1 200 OK"));
+        assert_eq!(&body_udfr[0..4], b"UDFR");
+        assert_eq!(
+            u64::from_le_bytes(body_udfr[4..12].try_into().unwrap()),
+            ver2
+        );
+        assert_eq!(body_udfr.len(), 36 + 320 * 240 * 4);
+        let px_off = 36 + (120 * 320 + 160) * 4;
+        assert!(
+            body_udfr[px_off] < 40,
+            "expected low R, got {}",
+            body_udfr[px_off]
+        );
+        assert!(
+            body_udfr[px_off + 1] < 40,
+            "expected low G, got {}",
+            body_udfr[px_off + 1]
+        );
+        assert!(
+            body_udfr[px_off + 2] > 200,
+            "expected high B, got {}",
+            body_udfr[px_off + 2]
+        );
+        assert_eq!(body_udfr[px_off + 3], 255);
+
+        let (st_png, _, body_png) = raw_http_get(port, "/frame.png", Some(&token));
+        assert!(st_png.starts_with("HTTP/1.1 200 OK"));
+        assert!(body_png.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+        {
+            session.inner.lock().unwrap().outbound_queue.clear();
+        }
+        let (st_kf_post, _, body_kf_post) =
+            raw_http_post_json(port, "/video/keyframe", Some(&token), "{}");
+        assert!(st_kf_post.starts_with("HTTP/1.1 200 OK"));
+        let kf_json: serde_json::Value = serde_json::from_slice(&body_kf_post).unwrap();
+        assert_eq!(kf_json["ok"], true);
+        {
+            let guard = session.inner.lock().unwrap();
+            assert!(guard.outbound_queue.iter().any(|(pkt, _, _)| {
+                crate::protocol::decode_byte_array_fields(pkt)
+                    .ok()
+                    .and_then(|f| crate::video::decode_video_cap_packet(&f))
+                    == Some((true, true))
+            }));
+        }
 
         shutdown.store(true, Ordering::SeqCst);
         let _ = handle.join();

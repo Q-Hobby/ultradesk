@@ -1,12 +1,18 @@
 use crate::input::{decode_host_input, HostInputEvent, KEY_DOWN, SYS_KEY_DOWN, VK_PACKET};
 use crate::protocol::{
-    decode_command_fields, decode_transport_body, encode_byte_array_fields, encode_relay_frame,
-    md5_hex_lower, FrameStream, DEFAULT_REGISTRATION_HOST,
+    atlas_layout, decode_command_fields, decode_transport_body, encode_byte_array_fields,
+    encode_relay_frame, md5_hex_lower, FrameStream, DEFAULT_REGISTRATION_HOST,
 };
-use crate::screen::{compress_rgb555_standard, DisplayLayout, MonitorRect, MonitorSelection};
+use crate::screen::{
+    compress_rgb555_standard, rgb555_lut, DisplayLayout, MonitorRect, MonitorSelection,
+    MAX_DISPLAY_PIXELS, MAX_JPEG_ATLAS_DIM,
+};
 use crate::server::encode_base64;
 use crate::session::{detect_local_ip, RegistrationTransport, SessionTransport};
+use image::codecs::jpeg::JpegEncoder;
+use image::{ExtendedColorType, ImageEncoder};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream, UdpSocket};
@@ -556,6 +562,7 @@ pub fn encode_host_clipboard(text: &str) -> Vec<u8> {
 }
 
 const MAX_SAFE_RELAY_FRAME_PAYLOAD: usize = 950_000;
+const JPEG_FALLBACK_BYTES: usize = 140_000;
 
 fn mask_rgb555_lsb(raw: &[u8], mask: u16) -> Vec<u8> {
     let mut out = Vec::with_capacity(raw.len());
@@ -569,33 +576,31 @@ fn mask_rgb555_lsb(raw: &[u8], mask: u16) -> Vec<u8> {
     out
 }
 
-pub fn encode_host_frame(
-    rect: (u32, u32, u32, u32),
-    rgb555_top_down: &[u8],
+fn cap_zstd_payload(raw: &[u8], initial: Vec<u8>) -> Result<Vec<u8>, String> {
+    if initial.len() <= MAX_SAFE_RELAY_FRAME_PAYLOAD {
+        return Ok(initial);
+    }
+    let mut compressed = compress_rgb555_standard(raw, 9)?;
+    for mask in [0x7BDEu16, 0x739Cu16, 0x6318u16] {
+        if compressed.len() <= MAX_SAFE_RELAY_FRAME_PAYLOAD {
+            break;
+        }
+        let quantized = mask_rgb555_lsb(raw, mask);
+        compressed = compress_rgb555_standard(&quantized, 9)?;
+    }
+    Ok(compressed)
+}
+
+fn pack_zstd_frame_packet(
+    rect_bytes: &[u8],
+    compressed: &[u8],
     seq: i32,
 ) -> Result<Vec<u8>, String> {
-    let mut compressed = compress_rgb555_standard(rgb555_top_down, 1)?;
-    if compressed.len() > MAX_SAFE_RELAY_FRAME_PAYLOAD {
-        compressed = compress_rgb555_standard(rgb555_top_down, 9)?;
-        for mask in [0x7BDEu16, 0x739Cu16, 0x6318u16] {
-            if compressed.len() <= MAX_SAFE_RELAY_FRAME_PAYLOAD {
-                break;
-            }
-            let quantized = mask_rgb555_lsb(rgb555_top_down, mask);
-            compressed = compress_rgb555_standard(&quantized, 9)?;
-        }
-    }
-    let mut rect_bytes = Vec::with_capacity(8);
-    rect_bytes.extend_from_slice(&(rect.0 as u16).to_le_bytes());
-    rect_bytes.extend_from_slice(&(rect.1 as u16).to_le_bytes());
-    rect_bytes.extend_from_slice(&(rect.2 as u16).to_le_bytes());
-    rect_bytes.extend_from_slice(&(rect.3 as u16).to_le_bytes());
-
     let seq_bytes = seq.to_le_bytes();
     let fields: [&[u8]; 11] = [
         &[1],
-        &rect_bytes,
-        &compressed,
+        rect_bytes,
+        compressed,
         &[],
         &seq_bytes,
         &[],
@@ -606,6 +611,347 @@ pub fn encode_host_frame(
         &[],
     ];
     encode_byte_array_fields(&fields)
+}
+
+pub fn encode_host_frame(
+    rect: (u32, u32, u32, u32),
+    rgb555_top_down: &[u8],
+    seq: i32,
+) -> Result<Vec<u8>, String> {
+    let compressed = cap_zstd_payload(
+        rgb555_top_down,
+        compress_rgb555_standard(rgb555_top_down, 1)?,
+    )?;
+    let mut rect_bytes = Vec::with_capacity(8);
+    rect_bytes.extend_from_slice(&(rect.0 as u16).to_le_bytes());
+    rect_bytes.extend_from_slice(&(rect.1 as u16).to_le_bytes());
+    rect_bytes.extend_from_slice(&(rect.2 as u16).to_le_bytes());
+    rect_bytes.extend_from_slice(&(rect.3 as u16).to_le_bytes());
+    pack_zstd_frame_packet(&rect_bytes, &compressed, seq)
+}
+
+fn is_high_entropy_rgb555(raw: &[u8], rects: &[(u32, u32, u32, u32)], full_w: u32) -> bool {
+    if full_w < 2 || rects.is_empty() {
+        return false;
+    }
+    let Some(full_row_bytes) = (full_w as usize).checked_mul(2) else {
+        return false;
+    };
+    let total_px: u64 = rects
+        .iter()
+        .map(|&(_, _, rw, rh)| (rw as u64) * (rh as u64))
+        .sum();
+    if total_px < 64 {
+        return false;
+    }
+
+    const MAX_SAMPLES: usize = 512;
+    let min_quota = if rects.len() > 128 { 1 } else { 4 };
+    let mut samples = 0usize;
+    let mut diffs = 0usize;
+    let mut delta_sum = 0u64;
+
+    for &(rx, ry, rw, rh) in rects {
+        if rw < 2 || rh == 0 {
+            continue;
+        }
+        let area = (rw as u64) * (rh as u64);
+        let quota = (((MAX_SAMPLES as u64) * area) / total_px).max(min_quota) as usize;
+        let rows_n = ((quota as f32).sqrt().ceil() as u32).max(1).min(rh);
+        let cols_n = ((quota as u32).div_ceil(rows_n)).max(1).min(rw - 1);
+
+        for r_i in 0..rows_n {
+            let y = ry + (r_i * rh) / rows_n;
+            let row_base = (y as usize) * full_row_bytes;
+            for c_i in 0..cols_n {
+                let x = rx + (c_i * (rw - 1)) / cols_n;
+                let off = row_base + (x as usize) * 2;
+                if off + 4 > raw.len() {
+                    continue;
+                }
+                let p0 = u16::from_le_bytes([raw[off], raw[off + 1]]);
+                let p1 = u16::from_le_bytes([raw[off + 2], raw[off + 3]]);
+                samples += 1;
+                if p0 != p1 {
+                    diffs += 1;
+                    let r0 = ((p0 >> 10) & 0x1F) as i32;
+                    let g0 = ((p0 >> 5) & 0x1F) as i32;
+                    let b0 = (p0 & 0x1F) as i32;
+                    let r1 = ((p1 >> 10) & 0x1F) as i32;
+                    let g1 = ((p1 >> 5) & 0x1F) as i32;
+                    let b1 = (p1 & 0x1F) as i32;
+                    delta_sum += ((r0 - r1).abs() + (g0 - g1).abs() + (b0 - b1).abs()) as u64;
+                }
+            }
+        }
+    }
+
+    if samples == 0 {
+        return false;
+    }
+    let diff_ratio = (diffs as f32) / (samples as f32);
+    let mean_delta = (delta_sum as f32) / (samples as f32);
+    diff_ratio > 0.55 && mean_delta >= 3.0
+}
+
+fn encode_jpeg_rgb888(
+    atlas_rgb: &[u8],
+    width: u32,
+    height: u32,
+    quality: u8,
+) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    JpegEncoder::new_with_quality(&mut out, quality.clamp(35, 95))
+        .write_image(atlas_rgb, width, height, ExtendedColorType::Rgb8)
+        .map_err(|e| format!("JPEG atlas encode failed: {}", e))?;
+    Ok(out)
+}
+
+pub fn encode_host_frame_jpeg_atlas(
+    rects: &[(u32, u32, u32, u32)],
+    full_rgb555: &[u8],
+    full_w: u32,
+    full_h: u32,
+    seq: i32,
+    block_size: i32,
+    quality: u8,
+) -> Result<Vec<u8>, String> {
+    if full_w == 0 || full_h == 0 || rects.is_empty() {
+        return Err("invalid frame or empty rectangles for JPEG atlas".to_string());
+    }
+    let expected_len = (full_w as usize)
+        .checked_mul(full_h as usize)
+        .and_then(|p| p.checked_mul(2))
+        .ok_or_else(|| "frame dimensions overflow".to_string())?;
+    if full_rgb555.len() < expected_len {
+        return Err("RGB555 buffer smaller than full_w x full_h".to_string());
+    }
+
+    let bs = block_size.clamp(16, 256);
+    let mut i32_rects = Vec::with_capacity(rects.len());
+    let mut rect_bytes_i16 = Vec::with_capacity(rects.len() * 8);
+    let mut sum_th = 0u64;
+
+    for &(rx, ry, rw, rh) in rects {
+        if rw == 0 || rh == 0 {
+            return Err("empty rectangle for JPEG atlas".to_string());
+        }
+        let x1 = rx
+            .checked_add(rw)
+            .ok_or_else(|| "rect x overflow".to_string())?;
+        let y1 = ry
+            .checked_add(rh)
+            .ok_or_else(|| "rect y overflow".to_string())?;
+        if x1 > full_w || y1 > full_h {
+            return Err("rectangle outside full frame bounds".to_string());
+        }
+        if rx > i16::MAX as u32
+            || ry > i16::MAX as u32
+            || rw > i16::MAX as u32
+            || rh > i16::MAX as u32
+        {
+            return Err("rectangle exceeds i16 bounds".to_string());
+        }
+        i32_rects.push((rx as i32, ry as i32, rw as i32, rh as i32));
+        rect_bytes_i16.extend_from_slice(&(rx as i16).to_le_bytes());
+        rect_bytes_i16.extend_from_slice(&(ry as i16).to_le_bytes());
+        rect_bytes_i16.extend_from_slice(&(rw as i16).to_le_bytes());
+        rect_bytes_i16.extend_from_slice(&(rh as i16).to_le_bytes());
+        let nx = rw.div_ceil(bs as u32) as u64;
+        sum_th = sum_th.saturating_add(nx.saturating_mul(rh as u64));
+    }
+
+    let max_h_aligned = ((MAX_JPEG_ATLAS_DIM as i32) / bs) * bs;
+    let target_h = ((sum_th.saturating_mul(bs as u64)) as f64).sqrt();
+    let mut atlas_h = (((target_h / bs as f64).ceil() as i32).max(1) * bs).min(max_h_aligned);
+    let mut layout = atlas_layout(&i32_rects, bs, atlas_h)?;
+    let mut used_w = layout
+        .iter()
+        .map(|&(_, _, w, _, sx, _)| (sx + w) as u32)
+        .max()
+        .unwrap_or(0);
+
+    while used_w > MAX_JPEG_ATLAS_DIM && atlas_h < max_h_aligned {
+        atlas_h = atlas_h.saturating_mul(2).min(max_h_aligned);
+        layout = atlas_layout(&i32_rects, bs, atlas_h)?;
+        used_w = layout
+            .iter()
+            .map(|&(_, _, w, _, sx, _)| (sx + w) as u32)
+            .max()
+            .unwrap_or(0);
+    }
+
+    if used_w == 0 || used_w > MAX_JPEG_ATLAS_DIM {
+        return Err("JPEG atlas width exceeds limit".to_string());
+    }
+    let aligned_w = used_w.div_ceil(8) * 8;
+    let atlas_w = if aligned_w <= MAX_JPEG_ATLAS_DIM
+        && (aligned_w as u64) * (atlas_h as u64) <= MAX_DISPLAY_PIXELS
+    {
+        aligned_w
+    } else {
+        used_w
+    };
+    if (atlas_w as u64) * (atlas_h as u64) > MAX_DISPLAY_PIXELS {
+        return Err("JPEG atlas pixel count exceeds limit".to_string());
+    }
+
+    let mut atlas_rgb = vec![0u8; (atlas_w as usize) * (atlas_h as usize) * 3];
+    let lut = rgb555_lut();
+    let full_row_bytes = (full_w as usize) * 2;
+    let atlas_row_bytes = (atlas_w as usize) * 3;
+    for (tile_x, tile_y, tile_w, tile_h, atlas_x, atlas_y) in layout {
+        let tw = tile_w as usize;
+        let th = tile_h as usize;
+        let tx = tile_x as usize;
+        let ty = tile_y as usize;
+        let ax = atlas_x as usize;
+        let ay = atlas_y as usize;
+        for r in 0..th {
+            let src_off = (ty + r) * full_row_bytes + tx * 2;
+            let dst_y = (atlas_h as usize) - 1 - (ay + r);
+            let dst_off = dst_y * atlas_row_bytes + ax * 3;
+            let src_slice = &full_rgb555[src_off..src_off + tw * 2];
+            let dst_slice = &mut atlas_rgb[dst_off..dst_off + tw * 3];
+            for (col, chunk) in src_slice.as_chunks::<2>().0.iter().enumerate() {
+                let val = u16::from_le_bytes([chunk[0], chunk[1]]);
+                let rgb = lut[(val & 0x7FFF) as usize];
+                let d = col * 3;
+                dst_slice[d] = (rgb >> 16) as u8;
+                dst_slice[d + 1] = (rgb >> 8) as u8;
+                dst_slice[d + 2] = rgb as u8;
+            }
+        }
+    }
+
+    let initial_q = quality.clamp(35, 95);
+    let mut jpeg_bytes = encode_jpeg_rgb888(&atlas_rgb, atlas_w, atlas_h as u32, initial_q)?;
+    for fallback_q in [initial_q.min(50), 35] {
+        if jpeg_bytes.len() <= MAX_SAFE_RELAY_FRAME_PAYLOAD {
+            break;
+        }
+        if fallback_q < initial_q {
+            jpeg_bytes = encode_jpeg_rgb888(&atlas_rgb, atlas_w, atlas_h as u32, fallback_q)?;
+        }
+    }
+
+    let seq_bytes = seq.to_le_bytes();
+    let fields: [&[u8]; 11] = [
+        &[1],
+        &[],
+        &[],
+        &[],
+        &seq_bytes,
+        &[],
+        &[],
+        &jpeg_bytes,
+        &rect_bytes_i16,
+        &[],
+        &[],
+    ];
+    encode_byte_array_fields(&fields)
+}
+
+pub fn encode_host_frame_rects(
+    rects: &[(u32, u32, u32, u32)],
+    full_rgb555: &[u8],
+    full_w: u32,
+    full_h: u32,
+    seq: i32,
+    block_size: i32,
+    jpeg_quality: u8,
+) -> Result<Vec<u8>, String> {
+    if full_w == 0 || full_h == 0 || rects.is_empty() {
+        return Err("invalid frame or empty rectangles".to_string());
+    }
+    let expected_len = (full_w as usize)
+        .checked_mul(full_h as usize)
+        .and_then(|p| p.checked_mul(2))
+        .ok_or_else(|| "frame dimensions overflow".to_string())?;
+    if full_rgb555.len() < expected_len {
+        return Err("RGB555 buffer smaller than full_w x full_h".to_string());
+    }
+
+    let mut total_pixels = 0u64;
+    for &(rx, ry, rw, rh) in rects {
+        if rw == 0 || rh == 0 {
+            return Err("empty dirty rectangle".to_string());
+        }
+        let x1 = rx
+            .checked_add(rw)
+            .ok_or_else(|| "rect x overflow".to_string())?;
+        let y1 = ry
+            .checked_add(rh)
+            .ok_or_else(|| "rect y overflow".to_string())?;
+        if x1 > full_w || y1 > full_h {
+            return Err("rectangle outside full frame bounds".to_string());
+        }
+        if rx > u16::MAX as u32
+            || ry > u16::MAX as u32
+            || rw > u16::MAX as u32
+            || rh > u16::MAX as u32
+        {
+            return Err("rectangle exceeds u16 bounds".to_string());
+        }
+        total_pixels = total_pixels.saturating_add((rw as u64) * (rh as u64));
+    }
+
+    if total_pixels >= 64 * 64 * 16 && is_high_entropy_rgb555(full_rgb555, rects, full_w) {
+        if let Ok(pkt) = encode_host_frame_jpeg_atlas(
+            rects,
+            full_rgb555,
+            full_w,
+            full_h,
+            seq,
+            block_size,
+            jpeg_quality,
+        ) {
+            return Ok(pkt);
+        }
+    }
+
+    let raw: Cow<'_, [u8]> = if rects.len() == 1 && rects[0] == (0, 0, full_w, full_h) {
+        Cow::Borrowed(&full_rgb555[..expected_len])
+    } else {
+        let full_row_bytes = (full_w as usize) * 2;
+        let mut buf = Vec::with_capacity((total_pixels as usize) * 2);
+        for &(rx, ry, rw, rh) in rects {
+            let sub_row_bytes = (rw as usize) * 2;
+            let x_off = (rx as usize) * 2;
+            for r in 0..(rh as usize) {
+                let src_start = ((ry as usize) + r) * full_row_bytes + x_off;
+                buf.extend_from_slice(&full_rgb555[src_start..src_start + sub_row_bytes]);
+            }
+        }
+        Cow::Owned(buf)
+    };
+
+    let compressed = compress_rgb555_standard(&raw, 1)?;
+    if compressed.len() > JPEG_FALLBACK_BYTES && total_pixels >= 64 * 64 {
+        if let Ok(jpeg_pkt) = encode_host_frame_jpeg_atlas(
+            rects,
+            full_rgb555,
+            full_w,
+            full_h,
+            seq,
+            block_size,
+            jpeg_quality,
+        ) {
+            if jpeg_pkt.len() < compressed.len() {
+                return Ok(jpeg_pkt);
+            }
+        }
+    }
+
+    let compressed = cap_zstd_payload(&raw, compressed)?;
+    let mut rect_bytes = Vec::with_capacity(rects.len() * 8);
+    for &(rx, ry, rw, rh) in rects {
+        rect_bytes.extend_from_slice(&(rx as u16).to_le_bytes());
+        rect_bytes.extend_from_slice(&(ry as u16).to_le_bytes());
+        rect_bytes.extend_from_slice(&(rw as u16).to_le_bytes());
+        rect_bytes.extend_from_slice(&(rh as u16).to_le_bytes());
+    }
+    pack_zstd_frame_packet(&rect_bytes, &compressed, seq)
 }
 
 fn peer_command_tag(payload: &[u8]) -> &[u8] {
@@ -644,6 +990,7 @@ pub enum HostAction {
 #[derive(Clone, Debug)]
 pub struct VideoQos {
     pub last_frame_sent_at: Option<Instant>,
+    in_flight_sent_at: std::collections::VecDeque<Instant>,
     pub rtt_ema_ms: f32,
     pub target_fps: u32,
     pub static_refresh_remaining: u8,
@@ -653,6 +1000,7 @@ impl Default for VideoQos {
     fn default() -> Self {
         Self {
             last_frame_sent_at: None,
+            in_flight_sent_at: std::collections::VecDeque::new(),
             rtt_ema_ms: 25.0,
             target_fps: 30,
             static_refresh_remaining: 0,
@@ -671,10 +1019,18 @@ impl VideoQos {
 
     pub fn on_frame_sent(&mut self, now: Instant) {
         self.last_frame_sent_at = Some(now);
+        while self.in_flight_sent_at.len() >= 16 {
+            self.in_flight_sent_at.pop_front();
+        }
+        self.in_flight_sent_at.push_back(now);
     }
 
     pub fn on_frame_ack(&mut self, now: Instant) {
-        if let Some(sent_at) = self.last_frame_sent_at {
+        let sent_at = self
+            .in_flight_sent_at
+            .pop_front()
+            .or(self.last_frame_sent_at);
+        if let Some(sent_at) = sent_at {
             let sample_ms = now.saturating_duration_since(sent_at).as_millis() as f32;
             self.rtt_ema_ms = 0.8 * self.rtt_ema_ms + 0.2 * sample_ms;
             self.target_fps = if self.rtt_ema_ms < 25.0 {
@@ -687,6 +1043,17 @@ impl VideoQos {
                 15
             };
         }
+    }
+
+    pub fn reset(&mut self) {
+        self.in_flight_sent_at.clear();
+        self.last_frame_sent_at = None;
+    }
+
+    pub fn oldest_in_flight_elapsed(&self, now: Instant) -> Option<Duration> {
+        self.in_flight_sent_at
+            .front()
+            .map(|&sent_at| now.saturating_duration_since(sent_at))
     }
 }
 
@@ -755,6 +1122,106 @@ pub fn compute_dirty_rect(
     Some((x0, y0_u32, w, h))
 }
 
+pub fn compute_dirty_tiles(
+    prev: &[u8],
+    curr: &[u8],
+    width: u32,
+    height: u32,
+    tile_size: u32,
+) -> Vec<(u32, u32, u32, u32)> {
+    if width == 0 || height == 0 {
+        return Vec::new();
+    }
+    let expected_len = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|p| p.checked_mul(2));
+    if prev.len() != curr.len() || Some(prev.len()) != expected_len {
+        return vec![(0, 0, width, height)];
+    }
+    if prev == curr {
+        return Vec::new();
+    }
+
+    let tile = tile_size.max(16);
+    let cols = width.div_ceil(tile) as usize;
+    let rows = height.div_ceil(tile) as usize;
+    let row_stride = (width as usize) * 2;
+    let mut rects: Vec<(u32, u32, u32, u32)> = Vec::new();
+    let mut prev_row_indices: Vec<usize> = Vec::new();
+    let mut row_dirty = vec![false; cols];
+
+    for gy in 0..rows {
+        let y = (gy as u32) * tile;
+        let th = tile.min(height - y);
+        row_dirty.fill(false);
+        let mut any_clean = true;
+
+        for dy in 0..(th as usize) {
+            if !any_clean {
+                break;
+            }
+            let row_start = ((y as usize) + dy) * row_stride;
+            if prev[row_start..row_start + row_stride] == curr[row_start..row_start + row_stride] {
+                continue;
+            }
+            any_clean = false;
+            for (gx, is_dirty) in row_dirty.iter_mut().enumerate() {
+                if *is_dirty {
+                    continue;
+                }
+                let x = (gx as u32) * tile;
+                let x_byte = (x as usize) * 2;
+                let tw_bytes = (tile.min(width - x) as usize) * 2;
+                if prev[row_start + x_byte..row_start + x_byte + tw_bytes]
+                    != curr[row_start + x_byte..row_start + x_byte + tw_bytes]
+                {
+                    *is_dirty = true;
+                } else {
+                    any_clean = true;
+                }
+            }
+        }
+
+        let mut cur_row_indices = Vec::new();
+        let mut gx = 0usize;
+        while gx < cols {
+            if !row_dirty[gx] {
+                gx += 1;
+                continue;
+            }
+            let start_gx = gx;
+            while gx < cols && row_dirty[gx] {
+                gx += 1;
+            }
+            let sx = (start_gx as u32) * tile;
+            let ex = ((gx as u32) * tile).min(width);
+            let sw = ex - sx;
+            if let Some(&idx) = prev_row_indices.iter().find(|&&i| {
+                let r = rects[i];
+                r.0 == sx && r.2 == sw && r.1 + r.3 == y
+            }) {
+                rects[idx].3 += th;
+                cur_row_indices.push(idx);
+            } else {
+                let idx = rects.len();
+                rects.push((sx, y, sw, th));
+                cur_row_indices.push(idx);
+            }
+        }
+        prev_row_indices = cur_row_indices;
+    }
+
+    let total_pixels = (width as u64) * (height as u64);
+    let dirty_pixels: u64 = rects
+        .iter()
+        .map(|&(_, _, rw, rh)| (rw as u64) * (rh as u64))
+        .sum();
+    if dirty_pixels * 4 >= total_pixels * 3 {
+        return vec![(0, 0, width, height)];
+    }
+    rects
+}
+
 pub struct HostCore {
     pub phase: HostPhase,
     pub temp_password: String,
@@ -765,12 +1232,21 @@ pub struct HostCore {
     pub active_viewer: Option<ViewerLogin>,
     pub control_allowed: bool,
     pub waiting_ack: bool,
+    pub in_flight_frames: usize,
     pub next_frame_seq: i32,
     pub layout: DisplayLayout,
     pub qos: VideoQos,
+    pub block_size: i32,
     pub e2e: crate::e2e::E2eNegotiationState,
     pub files: crate::file_transfer::FileTransferManager,
     pub used_nonces: std::collections::VecDeque<String>,
+    pub viewer_supports_h264: bool,
+    pub h264_mode_active: bool,
+    h264_consecutive_motion: u8,
+    h264_keyframe_requested: bool,
+    h264_last_motion_at: Option<Instant>,
+    h264_static_refreshed: bool,
+    h264_encoder: Option<crate::video::H264Encoder>,
 }
 
 impl HostCore {
@@ -793,12 +1269,62 @@ impl HostCore {
             active_viewer: None,
             control_allowed: true,
             waiting_ack: false,
+            in_flight_frames: 0,
             next_frame_seq: FIRST_FRAME_NUMBER,
             layout,
             qos: VideoQos::default(),
+            block_size: 32,
             e2e: crate::e2e::E2eNegotiationState::Disabled,
             files,
             used_nonces: std::collections::VecDeque::new(),
+            viewer_supports_h264: false,
+            h264_mode_active: false,
+            h264_consecutive_motion: 0,
+            h264_keyframe_requested: false,
+            h264_last_motion_at: None,
+            h264_static_refreshed: false,
+            h264_encoder: None,
+        }
+    }
+
+    fn reset_h264_state(&mut self) {
+        self.viewer_supports_h264 = false;
+        self.h264_mode_active = false;
+        self.h264_consecutive_motion = 0;
+        self.h264_keyframe_requested = false;
+        self.h264_last_motion_at = None;
+        self.h264_static_refreshed = false;
+        self.h264_encoder = None;
+    }
+
+    fn clear_in_flight(&mut self) {
+        self.in_flight_frames = 0;
+        self.waiting_ack = false;
+        self.qos.reset();
+    }
+
+    pub fn max_in_flight_frames(&self) -> usize {
+        if !self.e2e.is_enabled() {
+            1
+        } else if self.qos.rtt_ema_ms >= 20.0 {
+            3
+        } else {
+            2
+        }
+    }
+
+    pub fn can_send_frame(&self) -> bool {
+        self.phase == HostPhase::Streaming && self.in_flight_frames < self.max_in_flight_frames()
+    }
+
+    pub fn expire_stale_in_flight(&mut self, now: Instant) {
+        if self.in_flight_frames > 0
+            && self
+                .qos
+                .oldest_in_flight_elapsed(now)
+                .is_some_and(|d| d >= Duration::from_secs(2))
+        {
+            self.clear_in_flight();
         }
     }
 
@@ -886,12 +1412,14 @@ impl HostCore {
                 return actions;
             }
 
+            self.reset_h264_state();
             if self.auto_approve || (is_master && self.auto_approve_master) {
                 self.active_viewer = Some(login.clone());
                 self.phase = HostPhase::Starting;
                 self.control_allowed = login.wants_control;
                 self.next_frame_seq = FIRST_FRAME_NUMBER;
-                self.waiting_ack = false;
+                self.clear_in_flight();
+                self.block_size = 32;
                 let (answer_bytes, next_e2e) = match negotiated {
                     Some((ans, cipher)) => {
                         (ans, crate::e2e::E2eNegotiationState::Established(cipher))
@@ -933,7 +1461,8 @@ impl HostCore {
                 if peer_command_tag(payload) == b"19" {
                     self.phase = HostPhase::None;
                     self.active_viewer = None;
-                    self.waiting_ack = false;
+                    self.clear_in_flight();
+                    self.reset_h264_state();
                     self.e2e = crate::e2e::E2eNegotiationState::Disabled;
                     actions.push(HostAction::ReleaseAllInput);
                     actions.push(HostAction::SessionEnded("Viewer disconnected".to_string()));
@@ -955,13 +1484,14 @@ impl HostCore {
 
         if tag == b"17" && self.phase == HostPhase::Starting {
             self.phase = HostPhase::Streaming;
-            self.waiting_ack = false;
+            self.clear_in_flight();
             actions.push(HostAction::RequestCapture);
             return actions;
         }
 
-        if tag == b"18" && self.phase == HostPhase::Streaming && self.waiting_ack {
-            self.waiting_ack = false;
+        if tag == b"18" && self.phase == HostPhase::Streaming && self.in_flight_frames > 0 {
+            self.in_flight_frames = self.in_flight_frames.saturating_sub(1);
+            self.waiting_ack = self.in_flight_frames > 0;
             self.qos.on_frame_ack(now);
             actions.push(HostAction::RequestCapture);
             return actions;
@@ -970,7 +1500,9 @@ impl HostCore {
         if tag == b"19" {
             self.phase = HostPhase::None;
             self.active_viewer = None;
-            self.waiting_ack = false;
+            self.clear_in_flight();
+            self.reset_h264_state();
+            self.block_size = 32;
             self.e2e = crate::e2e::E2eNegotiationState::Disabled;
             self.files.reset_for_new_session();
             actions.push(HostAction::ReleaseAllInput);
@@ -996,6 +1528,51 @@ impl HostCore {
         }
 
         if matches!(self.phase, HostPhase::Starting | HostPhase::Streaming) {
+            if let Ok(fields) = crate::protocol::decode_byte_array_fields(payload) {
+                if self.e2e.is_enabled() {
+                    if let Some((supported, request_keyframe)) =
+                        crate::video::decode_video_cap_packet(&fields)
+                    {
+                        self.viewer_supports_h264 = supported;
+                        if !supported {
+                            self.h264_mode_active = false;
+                            self.h264_consecutive_motion = 0;
+                            self.h264_encoder = None;
+                        }
+                        if request_keyframe {
+                            self.h264_keyframe_requested = true;
+                            if let Some(ref mut enc) = self.h264_encoder {
+                                enc.force_keyframe();
+                            }
+                            if self.phase == HostPhase::Streaming {
+                                actions.push(HostAction::RequestCapture);
+                            }
+                        }
+                        return actions;
+                    }
+                }
+                if fields.len() > 1
+                    && !fields[0].is_empty()
+                    && fields[0][0] == 48
+                    && (fields[0].len() == 1 || (fields[0].len() == 2 && fields[0][1] == 0))
+                {
+                    let bs = match fields[1].len() {
+                        1 => fields[1][0] as i32,
+                        2 => i16::from_le_bytes([fields[1][0], fields[1][1]]) as i32,
+                        4 => i32::from_le_bytes([
+                            fields[1][0],
+                            fields[1][1],
+                            fields[1][2],
+                            fields[1][3],
+                        ]),
+                        _ => 0,
+                    };
+                    if bs > 0 {
+                        self.block_size = bs.clamp(16, 256);
+                    }
+                    return actions;
+                }
+            }
             if tag == b"12" {
                 let stripped = payload.strip_prefix(b"|||").unwrap_or(payload);
                 if let Some(rest) = stripped.strip_prefix(b"12|||") {
@@ -1076,7 +1653,7 @@ impl HostCore {
         self.phase = HostPhase::Starting;
         self.control_allowed = allow_control;
         self.next_frame_seq = FIRST_FRAME_NUMBER;
-        self.waiting_ack = false;
+        self.clear_in_flight();
         let (answer_bytes, next_e2e) = match std::mem::take(&mut self.e2e) {
             crate::e2e::E2eNegotiationState::Offered {
                 offer:
@@ -1107,6 +1684,8 @@ impl HostCore {
         let mut actions = Vec::new();
         self.phase = HostPhase::None;
         self.active_viewer = None;
+        self.clear_in_flight();
+        self.reset_h264_state();
         self.e2e = crate::e2e::E2eNegotiationState::Disabled;
         self.files.reset_for_new_session();
         actions.push(HostAction::SendPeer(encode_host_reject()));
@@ -1134,9 +1713,15 @@ impl HostCore {
             return actions;
         }
         self.layout = layout;
+        self.h264_mode_active = false;
+        self.h264_consecutive_motion = 0;
+        self.h264_keyframe_requested = true;
+        self.h264_last_motion_at = None;
+        self.h264_static_refreshed = false;
+        self.h264_encoder = None;
         if matches!(self.phase, HostPhase::Starting | HostPhase::Streaming) {
             self.phase = HostPhase::Starting;
-            self.waiting_ack = false;
+            self.clear_in_flight();
             actions.push(HostAction::ReleaseAllInput);
             let init_pkt = self.seal_peer_packet(&encode_host_screen_init(&self.layout));
             let ctrl_pkt =
@@ -1149,8 +1734,9 @@ impl HostCore {
 
     pub fn on_frame_acknowledged(&mut self) -> Vec<HostAction> {
         let mut actions = Vec::new();
-        if self.phase == HostPhase::Streaming && self.waiting_ack {
-            self.waiting_ack = false;
+        if self.phase == HostPhase::Streaming && self.in_flight_frames > 0 {
+            self.in_flight_frames = self.in_flight_frames.saturating_sub(1);
+            self.waiting_ack = self.in_flight_frames > 0;
             self.qos.on_frame_ack(Instant::now());
             actions.push(HostAction::RequestCapture);
         }
@@ -1162,20 +1748,167 @@ impl HostCore {
         rect: (u32, u32, u32, u32),
         rgb555_top_down: &[u8],
     ) -> Result<Vec<HostAction>, String> {
-        if self.phase != HostPhase::Streaming || self.waiting_ack {
+        if !self.can_send_frame() {
             return Ok(Vec::new());
         }
         let seq = self.next_frame_seq;
+        let encoded = encode_host_frame(rect, rgb555_top_down, seq)?;
         self.next_frame_seq = self.next_frame_seq.wrapping_add(1);
+        self.in_flight_frames += 1;
         self.waiting_ack = true;
         self.qos.on_frame_sent(Instant::now());
-        let packet = self.seal_peer_packet(&encode_host_frame(rect, rgb555_top_down, seq)?);
+        let packet = self.seal_peer_packet(&encoded);
         Ok(vec![HostAction::SendPeer(packet)])
     }
 
+    fn send_tile_frame_rects(
+        &mut self,
+        rects: &[(u32, u32, u32, u32)],
+        full_rgb555: &[u8],
+        dirty_pixels: u64,
+        now: Instant,
+    ) -> Result<Vec<HostAction>, String> {
+        let base_quality = if self.qos.rtt_ema_ms < 40.0 {
+            75
+        } else if self.qos.rtt_ema_ms < 100.0 {
+            65
+        } else {
+            55
+        };
+        let jpeg_quality = if dirty_pixels >= 1_000_000 {
+            if self.qos.rtt_ema_ms < 40.0 {
+                base_quality.min(60)
+            } else {
+                base_quality.min(52)
+            }
+        } else {
+            base_quality
+        };
+        let seq = self.next_frame_seq;
+        let encoded = encode_host_frame_rects(
+            rects,
+            full_rgb555,
+            self.layout.width,
+            self.layout.height,
+            seq,
+            self.block_size,
+            jpeg_quality,
+        )?;
+        self.next_frame_seq = self.next_frame_seq.wrapping_add(1);
+        self.in_flight_frames += 1;
+        self.waiting_ack = true;
+        self.qos.on_frame_sent(now);
+        let packet = self.seal_peer_packet(&encoded);
+        Ok(vec![HostAction::SendPeer(packet)])
+    }
+
+    pub fn send_frame_rects(
+        &mut self,
+        rects: &[(u32, u32, u32, u32)],
+        full_rgb555: &[u8],
+    ) -> Result<Vec<HostAction>, String> {
+        if !self.can_send_frame() || rects.is_empty() {
+            return Ok(Vec::new());
+        }
+        let dirty_pixels: u64 = rects
+            .iter()
+            .map(|&(_, _, rw, rh)| (rw as u64) * (rh as u64))
+            .sum();
+        let total_pixels = (self.layout.width as u64) * (self.layout.height as u64);
+        let now = Instant::now();
+
+        if self.e2e.is_enabled() && self.viewer_supports_h264 && total_pixels > 0 {
+            if dirty_pixels.saturating_mul(4) >= total_pixels {
+                self.h264_consecutive_motion = self.h264_consecutive_motion.saturating_add(1);
+                self.h264_last_motion_at = Some(now);
+                self.h264_static_refreshed = false;
+                if self.h264_mode_active || self.h264_consecutive_motion >= 2 {
+                    if self.h264_encoder.is_none() {
+                        match crate::video::H264Encoder::new() {
+                            Some(enc) => self.h264_encoder = Some(enc),
+                            None => self.viewer_supports_h264 = false,
+                        }
+                    }
+                    if let Some(ref mut enc) = self.h264_encoder {
+                        if !self.h264_mode_active || self.h264_keyframe_requested {
+                            enc.force_keyframe();
+                            self.h264_keyframe_requested = false;
+                        }
+                        let base_kbps: u32 = if total_pixels >= 1_500_000 {
+                            4500
+                        } else if total_pixels >= 600_000 {
+                            3000
+                        } else {
+                            1800
+                        };
+                        let rtt = self.qos.rtt_ema_ms;
+                        let bitrate_kbps = if rtt < 30.0 {
+                            base_kbps
+                        } else if rtt < 80.0 {
+                            base_kbps * 3 / 4
+                        } else {
+                            base_kbps / 2
+                        };
+                        match enc
+                            .encode_rgb555(
+                                full_rgb555,
+                                self.layout.width,
+                                self.layout.height,
+                                bitrate_kbps,
+                            )
+                            .and_then(|frame| crate::video::encode_video_h264_packet(&frame))
+                        {
+                            Ok(raw_pkt) => {
+                                self.next_frame_seq = self.next_frame_seq.wrapping_add(1);
+                                self.in_flight_frames += 1;
+                                self.waiting_ack = true;
+                                self.qos.on_frame_sent(now);
+                                self.h264_mode_active = true;
+                                let sealed = self.seal_peer_packet(&raw_pkt);
+                                return Ok(vec![HostAction::SendPeer(sealed)]);
+                            }
+                            Err(_) => {
+                                self.h264_mode_active = false;
+                                self.h264_encoder = None;
+                            }
+                        }
+                    }
+                }
+            } else {
+                self.h264_consecutive_motion = 0;
+                self.h264_mode_active = false;
+            }
+        }
+
+        self.send_tile_frame_rects(rects, full_rgb555, dirty_pixels, now)
+    }
+
+    pub fn send_static_refresh_if_needed(
+        &mut self,
+        full_rgb555: &[u8],
+        now: Instant,
+    ) -> Result<Vec<HostAction>, String> {
+        if self.can_send_frame()
+            && self.h264_mode_active
+            && !self.h264_static_refreshed
+            && self
+                .h264_last_motion_at
+                .is_some_and(|t| now.saturating_duration_since(t) >= Duration::from_millis(350))
+        {
+            self.h264_mode_active = false;
+            self.h264_consecutive_motion = 0;
+            self.h264_static_refreshed = true;
+            let w = self.layout.width;
+            let h = self.layout.height;
+            let total_pixels = (w as u64) * (h as u64);
+            return self.send_tile_frame_rects(&[(0, 0, w, h)], full_rgb555, total_pixels, now);
+        }
+        Ok(Vec::new())
+    }
+
     pub fn send_frame(&mut self, rgb555_top_down: &[u8]) -> Result<Vec<HostAction>, String> {
-        self.send_frame_rect(
-            (0, 0, self.layout.width, self.layout.height),
+        self.send_frame_rects(
+            &[(0, 0, self.layout.width, self.layout.height)],
             rgb555_top_down,
         )
     }
@@ -1188,7 +1921,9 @@ impl HostCore {
         }
         self.phase = HostPhase::None;
         self.active_viewer = None;
-        self.waiting_ack = false;
+        self.clear_in_flight();
+        self.reset_h264_state();
+        self.block_size = 32;
         self.e2e = crate::e2e::E2eNegotiationState::Disabled;
         self.files.reset_for_new_session();
         actions.push(HostAction::ReleaseAllInput);
@@ -3560,7 +4295,6 @@ struct HostSessionInner {
     outbound_peer_packets: Vec<Vec<u8>>,
     pending_chats: Vec<String>,
     pending_clipboard: Option<String>,
-    capture_needed: bool,
     force_keyframe: bool,
     last_frame: Vec<u8>,
     peer_throttles: std::collections::HashMap<String, LoginThrottle>,
@@ -3732,7 +4466,6 @@ impl HostSession {
             outbound_peer_packets: Vec::new(),
             pending_chats: Vec::new(),
             pending_clipboard: None,
-            capture_needed: false,
             force_keyframe: true,
             last_frame: Vec::new(),
             peer_throttles: std::collections::HashMap::new(),
@@ -3821,9 +4554,6 @@ impl HostSession {
                 }
                 HostAction::SessionStarted(_) => {
                     s.force_keyframe = true;
-                }
-                HostAction::RequestCapture => {
-                    s.capture_needed = true;
                 }
                 HostAction::InjectInput(pkt) => {
                     let translated = offset_host_input_packet(pkt, ox, oy);
@@ -3971,7 +4701,6 @@ impl HostSession {
             s.lan_port = lan_port;
             s.lan_viewer_active = false;
             s.outbound_peer_packets.clear();
-            s.capture_needed = false;
             s.last_frame.clear();
             Self::refresh_display_layout(&mut s);
             (s.generation, listener)
@@ -4194,7 +4923,7 @@ impl HostSession {
                 if peer_authenticated {
                     let mut peer = pending.swap_remove(i);
                     let _ = peer.stream.set_nonblocking(false);
-                    let _ = peer.stream.set_read_timeout(Some(Duration::from_millis(5)));
+                    let _ = peer.stream.set_read_timeout(Some(Duration::from_millis(2)));
                     let _ = peer.stream.set_write_timeout(Some(Duration::from_secs(2)));
                     let outbound: Vec<Vec<u8>> = {
                         let mut s = self.inner.lock().unwrap();
@@ -4259,10 +4988,13 @@ impl HostSession {
                 }
 
                 let should_capture = {
-                    let s = self.inner.lock().unwrap();
-                    s.core.phase == HostPhase::Streaming
-                        && !s.core.waiting_ack
-                        && (s.capture_needed || Instant::now() >= active.next_capture_at)
+                    let mut s = self.inner.lock().unwrap();
+                    let now = Instant::now();
+                    s.core.expire_stale_in_flight(now);
+                    s.core.can_send_frame()
+                        && (s.force_keyframe
+                            || s.last_frame.is_empty()
+                            || now >= active.next_capture_at)
                 };
                 if should_capture {
                     had_activity = true;
@@ -4641,11 +5373,12 @@ impl HostSession {
                 }
 
                 let should_capture = {
-                    let s = self.inner.lock().unwrap();
+                    let mut s = self.inner.lock().unwrap();
+                    let now = Instant::now();
+                    s.core.expire_stale_in_flight(now);
                     !s.lan_viewer_active
-                        && s.core.phase == HostPhase::Streaming
-                        && !s.core.waiting_ack
-                        && (s.capture_needed || Instant::now() >= next_capture_at)
+                        && s.core.can_send_frame()
+                        && (s.force_keyframe || s.last_frame.is_empty() || now >= next_capture_at)
                 };
                 if should_capture {
                     let capture_start = Instant::now();
@@ -4883,10 +5616,9 @@ impl HostSession {
 
     pub fn step_capture(&self) -> Result<Vec<HostAction>, String> {
         let mut s = self.inner.lock().unwrap();
-        if s.core.phase != HostPhase::Streaming || s.core.waiting_ack {
+        if !s.core.can_send_frame() {
             return Ok(Vec::new());
         }
-        s.capture_needed = false;
         let rect = MonitorRect {
             left: s.core.layout.virtual_left,
             top: s.core.layout.virtual_top,
@@ -4894,42 +5626,29 @@ impl HostSession {
             bottom: s.core.layout.virtual_top + s.core.layout.height as i32,
         };
         let raw = s.backend.capturer.capture_screen(rect)?;
+        let w = s.core.layout.width;
+        let h = s.core.layout.height;
 
         if s.force_keyframe || s.last_frame.is_empty() || s.last_frame.len() != raw.len() {
-            let actions = s.core.send_frame(&raw)?;
+            let actions = s.core.send_frame_rects(&[(0, 0, w, h)], &raw)?;
             s.last_frame = raw;
             s.force_keyframe = false;
             Self::record_actions(&mut s, &actions);
             return Ok(actions);
         }
 
-        match compute_dirty_rect(
-            &s.last_frame,
-            &raw,
-            s.core.layout.width,
-            s.core.layout.height,
-        ) {
-            None => Ok(Vec::new()),
-            Some((dx, dy, dw, dh)) => {
-                let total_pixels = (s.core.layout.width as u64) * (s.core.layout.height as u64);
-                let dirty_pixels = (dw as u64) * (dh as u64);
-                let actions = if dirty_pixels * 4 < total_pixels * 3 {
-                    let mut sub_raw = Vec::with_capacity((dw as usize) * (dh as usize) * 2);
-                    let full_row_bytes = (s.core.layout.width as usize) * 2;
-                    let sub_row_bytes = (dw as usize) * 2;
-                    for r in 0..dh {
-                        let src_start = ((dy + r) as usize) * full_row_bytes + (dx as usize) * 2;
-                        sub_raw.extend_from_slice(&raw[src_start..src_start + sub_row_bytes]);
-                    }
-                    s.core.send_frame_rect((dx, dy, dw, dh), &sub_raw)?
-                } else {
-                    s.core.send_frame(&raw)?
-                };
-                s.last_frame = raw;
+        let rects = compute_dirty_tiles(&s.last_frame, &raw, w, h, 64);
+        if rects.is_empty() {
+            let actions = s.core.send_static_refresh_if_needed(&raw, Instant::now())?;
+            if !actions.is_empty() {
                 Self::record_actions(&mut s, &actions);
-                Ok(actions)
             }
+            return Ok(actions);
         }
+        let actions = s.core.send_frame_rects(&rects, &raw)?;
+        s.last_frame = raw;
+        Self::record_actions(&mut s, &actions);
+        Ok(actions)
     }
 
     pub fn capture_rgb888_snapshot(&self) -> Result<(u32, u32, Vec<u8>), String> {
@@ -6300,5 +7019,877 @@ mod tests {
             parse_relay_address(cgnat_addr),
             Some((12345, "100.64.1.2".to_string()))
         );
+    }
+
+    fn rgb555_bytes_from_fn(w: u32, h: u32, mut f: impl FnMut(u32, u32) -> u16) -> Vec<u8> {
+        let mut out = Vec::with_capacity((w as usize) * (h as usize) * 2);
+        for y in 0..h {
+            for x in 0..w {
+                out.extend_from_slice(&f(x, y).to_le_bytes());
+            }
+        }
+        out
+    }
+
+    fn set_rgb555_rect(buf: &mut [u8], full_w: u32, rx: u32, ry: u32, rw: u32, rh: u32, px: u16) {
+        let bytes = px.to_le_bytes();
+        let stride = (full_w as usize) * 2;
+        for y in ry..(ry + rh) {
+            for x in rx..(rx + rw) {
+                let idx = (y as usize) * stride + (x as usize) * 2;
+                buf[idx] = bytes[0];
+                buf[idx + 1] = bytes[1];
+            }
+        }
+    }
+
+    fn rect_psnr_db(
+        screen: &RGB555Screen,
+        full_rgb555: &[u8],
+        full_w: u32,
+        rects: &[(u32, u32, u32, u32)],
+    ) -> f64 {
+        let lut = rgb555_lut();
+        let mut sse = 0.0f64;
+        let mut channels = 0usize;
+        for &(rx, ry, rw, rh) in rects {
+            for y in ry..(ry + rh) {
+                for x in rx..(rx + rw) {
+                    let off = ((y * full_w + x) as usize) * 2;
+                    let v = u16::from_le_bytes([full_rgb555[off], full_rgb555[off + 1]]);
+                    let expected = lut[(v & 0x7FFF) as usize];
+                    let er = ((expected >> 16) & 0xFF) as f64;
+                    let eg = ((expected >> 8) & 0xFF) as f64;
+                    let eb = (expected & 0xFF) as f64;
+                    let (ar, ag, ab) = screen.canvas.get_pixel(x, y);
+                    sse += (er - ar as f64).powi(2)
+                        + (eg - ag as f64).powi(2)
+                        + (eb - ab as f64).powi(2);
+                    channels += 3;
+                }
+            }
+        }
+        let mse = sse / (channels.max(1) as f64);
+        if mse == 0.0 {
+            99.0
+        } else {
+            10.0 * ((255.0f64 * 255.0) / mse).log10()
+        }
+    }
+
+    #[test]
+    fn test_compute_dirty_tiles() {
+        let w = 1920u32;
+        let h = 1080u32;
+        let prev = vec![0u8; (w * h * 2) as usize];
+        assert!(compute_dirty_tiles(&prev, &prev, w, h, 64).is_empty());
+        assert!(compute_dirty_tiles(&[], &[], 0, 0, 64).is_empty());
+        assert_eq!(
+            compute_dirty_tiles(&prev[..10], &prev, w, h, 64),
+            vec![(0, 0, w, h)]
+        );
+
+        let mut corners = prev.clone();
+        set_rgb555_rect(&mut corners, w, 5, 5, 10, 10, 0x7C00);
+        set_rgb555_rect(&mut corners, w, 1900, 1060, 10, 10, 0x03E0);
+        let corner_rects = compute_dirty_tiles(&prev, &corners, w, h, 64);
+        assert_eq!(corner_rects, vec![(0, 0, 64, 64), (1856, 1024, 64, 56)]);
+        let area: u64 = corner_rects
+            .iter()
+            .map(|&(_, _, rw, rh)| (rw as u64) * (rh as u64))
+            .sum();
+        assert!(area <= 8192);
+
+        let mw = 320u32;
+        let mh = 320u32;
+        let m_prev = vec![0u8; (mw * mh * 2) as usize];
+        let mut merged_2x2 = m_prev.clone();
+        for (px, py) in [(70, 70), (140, 70), (70, 140), (140, 140)] {
+            set_rgb555_rect(&mut merged_2x2, mw, px, py, 1, 1, 0x7FFF);
+        }
+        assert_eq!(
+            compute_dirty_tiles(&m_prev, &merged_2x2, mw, mh, 64),
+            vec![(64, 64, 128, 128)]
+        );
+
+        let mut two_cols = m_prev.clone();
+        for (px, py) in [(10, 10), (200, 10), (10, 80), (200, 80)] {
+            set_rgb555_rect(&mut two_cols, mw, px, py, 1, 1, 0x001F);
+        }
+        assert_eq!(
+            compute_dirty_tiles(&m_prev, &two_cols, mw, mh, 64),
+            vec![(0, 0, 64, 128), (192, 0, 64, 128)]
+        );
+
+        let mut mostly_dirty = m_prev.clone();
+        set_rgb555_rect(&mut mostly_dirty, mw, 0, 0, 320, 256, 0x03E0);
+        assert_eq!(
+            compute_dirty_tiles(&m_prev, &mostly_dirty, mw, mh, 64),
+            vec![(0, 0, mw, mh)]
+        );
+    }
+
+    #[test]
+    fn test_multi_rect_zstd_round_trip() {
+        let w = 256u32;
+        let h = 256u32;
+        let mut raw = vec![0u8; (w * h * 2) as usize];
+        set_rgb555_rect(&mut raw, w, 0, 0, 64, 64, 0x7C00);
+        set_rgb555_rect(&mut raw, w, 192, 192, 64, 64, 0x03E0);
+
+        let rects = [(0, 0, 64, 64), (192, 192, 64, 64)];
+        let pkt = encode_host_frame_rects(&rects, &raw, w, h, 42, 32, 75).unwrap();
+        let fields = decode_byte_array_fields_checked(&pkt, Some(11)).unwrap();
+        assert_eq!(fields[0], vec![1]);
+        assert_eq!(fields[1].len(), 16);
+        assert!(fields[2].starts_with(b"\x28\xb5\x2f\xfd"));
+        assert!(fields[7].is_empty());
+
+        let mut screen = RGB555Screen::new((w, h), ZstdDictionaryDecoder::default(), 100, 32);
+        screen.canvas = crate::screen::RgbBuffer::new_with_color(w, h, (10, 20, 30));
+        let applied = screen.apply(&fields).unwrap();
+        assert_eq!(applied, 2);
+        assert_eq!(screen.canvas.get_pixel(0, 0), (255, 0, 0));
+        assert_eq!(screen.canvas.get_pixel(63, 63), (255, 0, 0));
+        assert_eq!(screen.canvas.get_pixel(192, 192), (0, 255, 0));
+        assert_eq!(screen.canvas.get_pixel(255, 255), (0, 255, 0));
+        assert_eq!(screen.canvas.get_pixel(128, 128), (10, 20, 30));
+    }
+
+    #[test]
+    fn test_jpeg_atlas_round_trip_and_hybrid_routing() {
+        let w = 200u32;
+        let h = 150u32;
+        let photo_raw = rgb555_bytes_from_fn(w, h, |x, y| {
+            let r5 = (((x * 3 + y * 2) % 240) / 8) as u16;
+            let g5 = (((x * 5 + y * 3 + 40) % 240) / 8) as u16;
+            let b5 = (((x * 2 + y * 7 + 80) % 240) / 8) as u16;
+            (r5 << 10) | (g5 << 5) | b5
+        });
+
+        let full_pkt =
+            encode_host_frame_jpeg_atlas(&[(0, 0, w, h)], &photo_raw, w, h, 7, 32, 85).unwrap();
+        let full_fields = decode_byte_array_fields_checked(&full_pkt, Some(11)).unwrap();
+        assert!(full_fields[7].starts_with(b"\xff\xd8"));
+        assert!(!full_fields[8].is_empty());
+        assert!(full_fields[1].is_empty());
+        assert!(full_fields[2].is_empty());
+
+        let mut screen = RGB555Screen::new((w, h), ZstdDictionaryDecoder::default(), 100, 32);
+        let applied = screen.apply(&full_fields).unwrap();
+        assert!(applied > 0);
+        let full_psnr = rect_psnr_db(&screen, &photo_raw, w, &[(0, 0, w, h)]);
+        assert!(
+            full_psnr > 30.0,
+            "expected full-frame JPEG atlas PSNR > 30 dB, got {:.2}",
+            full_psnr
+        );
+
+        let dirty_rects = [(10, 15, 70, 50), (110, 80, 80, 60)];
+        let dirty_pkt =
+            encode_host_frame_jpeg_atlas(&dirty_rects, &photo_raw, w, h, 8, 32, 85).unwrap();
+        let dirty_fields = decode_byte_array_fields_checked(&dirty_pkt, Some(11)).unwrap();
+        assert!(dirty_fields[7].starts_with(b"\xff\xd8"));
+        assert_eq!(dirty_fields[8].len(), 16);
+
+        let mut dirty_screen = RGB555Screen::new((w, h), ZstdDictionaryDecoder::default(), 100, 32);
+        dirty_screen.canvas = crate::screen::RgbBuffer::new_with_color(w, h, (12, 34, 56));
+        dirty_screen.apply(&dirty_fields).unwrap();
+        let dirty_psnr = rect_psnr_db(&dirty_screen, &photo_raw, w, &dirty_rects);
+        assert!(
+            dirty_psnr > 30.0,
+            "expected multi-rect JPEG atlas PSNR > 30 dB, got {:.2}",
+            dirty_psnr
+        );
+        assert_eq!(dirty_screen.canvas.get_pixel(0, 0), (12, 34, 56));
+        assert_eq!(dirty_screen.canvas.get_pixel(100, 70), (12, 34, 56));
+
+        let hw = 320u32;
+        let hh = 240u32;
+        let noisy_raw = rgb555_bytes_from_fn(hw, hh, |x, y| {
+            let mut hval = (x.wrapping_mul(374761393)) ^ (y.wrapping_mul(668265263));
+            hval = (hval ^ (hval >> 13)).wrapping_mul(1274126177);
+            let r5 = ((hval >> 10) & 0x1F) as u16;
+            let g5 = ((hval >> 5) & 0x1F) as u16;
+            let b5 = (hval & 0x1F) as u16;
+            (r5 << 10) | (g5 << 5) | b5
+        });
+        assert!(is_high_entropy_rgb555(&noisy_raw, &[(0, 0, hw, hh)], hw));
+        let hybrid_jpeg =
+            encode_host_frame_rects(&[(0, 0, hw, hh)], &noisy_raw, hw, hh, 9, 32, 75).unwrap();
+        let hybrid_fields = decode_byte_array_fields_checked(&hybrid_jpeg, Some(11)).unwrap();
+        assert!(hybrid_fields[7].starts_with(b"\xff\xd8"));
+        assert!(hybrid_fields[2].is_empty());
+
+        let mut ui_raw = [0xEF, 0x7B].repeat((hw * hh) as usize);
+        set_rgb555_rect(&mut ui_raw, hw, 20, 20, 280, 24, 0x0421);
+        assert!(!is_high_entropy_rgb555(&ui_raw, &[(0, 0, hw, hh)], hw));
+        let hybrid_zstd =
+            encode_host_frame_rects(&[(0, 0, hw, hh)], &ui_raw, hw, hh, 10, 32, 75).unwrap();
+        let zstd_fields = decode_byte_array_fields_checked(&hybrid_zstd, Some(11)).unwrap();
+        assert!(zstd_fields[7].is_empty());
+        assert!(!zstd_fields[2].is_empty());
+    }
+
+    struct ScriptedCapturer {
+        frames: Vec<Vec<u8>>,
+        idx: usize,
+    }
+
+    impl Capturer for ScriptedCapturer {
+        fn enumerate_displays(&mut self) -> Result<Vec<MonitorRect>, String> {
+            Ok(vec![MonitorRect {
+                left: 0,
+                top: 0,
+                right: 320,
+                bottom: 240,
+            }])
+        }
+
+        fn capture_screen(&mut self, _rect: MonitorRect) -> Result<Vec<u8>, String> {
+            let f = self.frames[self.idx.min(self.frames.len() - 1)].clone();
+            self.idx += 1;
+            Ok(f)
+        }
+    }
+
+    #[test]
+    fn test_host_core_kind_48_block_size_and_step_capture_multi_rect() {
+        let layout = DisplayLayout {
+            width: 320,
+            height: 240,
+            virtual_left: 0,
+            virtual_top: 0,
+            monitors: vec![MonitorRect {
+                left: 0,
+                top: 0,
+                right: 320,
+                bottom: 240,
+            }],
+        };
+        let mut core = HostCore::new("temp_pass", None, layout.clone());
+        assert_eq!(core.block_size, 32);
+        core.auto_approve = true;
+        let now = Instant::now();
+        core.handle_packet(&sample_login_payload("temp_pass", "2", 1), now);
+        assert_eq!(core.phase, HostPhase::Starting);
+
+        let pkt64 = encode_byte_array_fields(&[&[48u8], &[64u8]]).unwrap();
+        core.handle_packet(&pkt64, now);
+        assert_eq!(core.block_size, 64);
+
+        let pkt128 = encode_byte_array_fields(&[&[48u8], &128i16.to_le_bytes()]).unwrap();
+        core.handle_packet(&pkt128, now);
+        assert_eq!(core.block_size, 128);
+
+        let pkt_low = encode_byte_array_fields(&[&[48u8], &[8u8]]).unwrap();
+        core.handle_packet(&pkt_low, now);
+        assert_eq!(core.block_size, 16);
+
+        let pkt_high = encode_byte_array_fields(&[&[48u8], &512i16.to_le_bytes()]).unwrap();
+        core.handle_packet(&pkt_high, now);
+        assert_eq!(core.block_size, 256);
+
+        core.handle_packet(b"19", now);
+        assert_eq!(core.block_size, 32);
+
+        let frame0 = vec![0u8; 320 * 240 * 2];
+        let mut frame1 = frame0.clone();
+        set_rgb555_rect(&mut frame1, 320, 0, 0, 32, 32, 0x7C00);
+        set_rgb555_rect(&mut frame1, 320, 260, 180, 32, 32, 0x03E0);
+        let mut backend = DesktopBackend::headless(320, 240);
+        backend.capturer = Box::new(ScriptedCapturer {
+            frames: vec![frame0, frame1],
+            idx: 0,
+        });
+        let session = HostSession::new("temp_pass", None, layout, backend);
+        session.set_auto_approve(true);
+        session
+            .handle_peer_payload(&sample_login_payload("temp_pass", "2", 1))
+            .unwrap();
+        session.handle_peer_payload(b"17").unwrap();
+
+        let kf_actions = session.step_capture().unwrap();
+        let kf_pkt = match &kf_actions[0] {
+            HostAction::SendPeer(p) => p,
+            _ => panic!("expected keyframe SendPeer"),
+        };
+        let mut screen = RGB555Screen::new((320, 240), ZstdDictionaryDecoder::default(), 100, 32);
+        let kf_fields = decode_byte_array_fields_checked(kf_pkt, Some(11)).unwrap();
+        assert_eq!(screen.apply(&kf_fields).unwrap(), 1);
+
+        session.handle_peer_payload(b"18").unwrap();
+        let delta_actions = session.step_capture().unwrap();
+        let delta_pkt = match &delta_actions[0] {
+            HostAction::SendPeer(p) => p,
+            _ => panic!("expected delta SendPeer"),
+        };
+        let delta_fields = decode_byte_array_fields_checked(delta_pkt, Some(11)).unwrap();
+        assert_eq!(delta_fields[1].len(), 16);
+        assert_eq!(screen.apply(&delta_fields).unwrap(), 2);
+        assert_eq!(screen.canvas.get_pixel(10, 10), (255, 0, 0));
+        assert_eq!(screen.canvas.get_pixel(270, 190), (0, 255, 0));
+        assert_eq!(screen.canvas.get_pixel(160, 120), (0, 0, 0));
+    }
+
+    #[test]
+    fn test_video_qos_per_frame_fifo_rtt_and_reset() {
+        let mut qos = VideoQos::new();
+        let t0 = Instant::now();
+        assert_eq!(qos.oldest_in_flight_elapsed(t0), None);
+
+        qos.on_frame_sent(t0);
+        qos.on_frame_sent(t0 + Duration::from_millis(16));
+        assert_eq!(
+            qos.oldest_in_flight_elapsed(t0 + Duration::from_millis(50)),
+            Some(Duration::from_millis(50))
+        );
+
+        qos.on_frame_ack(t0 + Duration::from_millis(40));
+        assert!((qos.rtt_ema_ms - 28.0).abs() < 0.01);
+        assert_eq!(qos.target_fps, 35);
+        assert_eq!(
+            qos.oldest_in_flight_elapsed(t0 + Duration::from_millis(50)),
+            Some(Duration::from_millis(34))
+        );
+
+        qos.on_frame_ack(t0 + Duration::from_millis(56));
+        assert!((qos.rtt_ema_ms - 30.4).abs() < 0.01);
+        assert_eq!(
+            qos.oldest_in_flight_elapsed(t0 + Duration::from_millis(60)),
+            None
+        );
+
+        qos.last_frame_sent_at = Some(t0);
+        qos.on_frame_ack(t0 + Duration::from_millis(10));
+        assert!((qos.rtt_ema_ms - 26.32).abs() < 0.01);
+
+        for i in 0..10 {
+            let s = t0 + Duration::from_millis(i * 20);
+            qos.on_frame_sent(s);
+            qos.on_frame_ack(s + Duration::from_millis(150));
+        }
+        assert!(qos.rtt_ema_ms >= 120.0);
+        assert_eq!(qos.target_fps, 15);
+
+        for i in 0..10 {
+            let s = t0 + Duration::from_millis(500 + i * 20);
+            qos.on_frame_sent(s);
+            qos.on_frame_ack(s + Duration::from_millis(5));
+        }
+        assert!(qos.rtt_ema_ms < 25.0);
+        assert_eq!(qos.target_fps, 60);
+
+        qos.on_frame_sent(t0 + Duration::from_secs(1));
+        assert!(qos
+            .oldest_in_flight_elapsed(t0 + Duration::from_secs(2))
+            .is_some());
+        qos.reset();
+        assert_eq!(qos.last_frame_sent_at, None);
+        assert_eq!(
+            qos.oldest_in_flight_elapsed(t0 + Duration::from_secs(2)),
+            None
+        );
+    }
+
+    #[test]
+    fn test_non_e2e_strict_stop_and_wait_gating() {
+        let layout = DisplayLayout {
+            width: 4,
+            height: 4,
+            virtual_left: 0,
+            virtual_top: 0,
+            monitors: vec![MonitorRect {
+                left: 0,
+                top: 0,
+                right: 4,
+                bottom: 4,
+            }],
+        };
+        let mut core = HostCore::new("temp_pass", None, layout);
+        core.auto_approve = true;
+        let now = Instant::now();
+        core.handle_packet(&sample_login_payload("temp_pass", "2", 1), now);
+        core.handle_packet(b"17", now);
+        assert!(!core.e2e.is_enabled());
+        assert_eq!(core.max_in_flight_frames(), 1);
+        assert!(core.can_send_frame());
+
+        let raw = vec![0x1fu8; 4 * 4 * 2];
+        let f1 = core.send_frame(&raw).unwrap();
+        assert_eq!(f1.len(), 1);
+        assert_eq!(core.in_flight_frames, 1);
+        assert!(core.waiting_ack);
+        assert!(!core.can_send_frame());
+
+        let seq_after_f1 = core.next_frame_seq;
+        let f2 = core.send_frame(&raw).unwrap();
+        assert!(f2.is_empty());
+        assert_eq!(core.in_flight_frames, 1);
+        assert_eq!(core.next_frame_seq, seq_after_f1);
+
+        let ack = core.handle_packet(b"18", now + Duration::from_millis(10));
+        assert_eq!(ack, vec![HostAction::RequestCapture]);
+        assert_eq!(core.in_flight_frames, 0);
+        assert!(!core.waiting_ack);
+        assert!(core.can_send_frame());
+
+        let f2_unlocked = core.send_frame(&raw).unwrap();
+        assert_eq!(f2_unlocked.len(), 1);
+        assert_eq!(core.in_flight_frames, 1);
+        assert!(core.waiting_ack);
+    }
+
+    #[test]
+    fn test_e2e_sliding_window_pipelining_and_stale_ack_recovery() {
+        let layout = DisplayLayout {
+            width: 4,
+            height: 4,
+            virtual_left: 0,
+            virtual_top: 0,
+            monitors: vec![MonitorRect {
+                left: 0,
+                top: 0,
+                right: 4,
+                bottom: 4,
+            }],
+        };
+        let now = Instant::now();
+        let nonce = "12345678";
+        let temp_pw = "temp_pass";
+        let proof = md5_hex_lower(format!("{}{}", nonce, temp_pw).as_bytes());
+        let (offer_wire, viewer_offer_state) =
+            crate::e2e::create_viewer_offer_for_password(nonce, temp_pw, "");
+        let login_pkt = format!(
+            "login:{nonce}:{proof}:1920:1080:7:15:15:30:16:111222333:E2E Viewer:1:{}:x:conn:2:45:0:0:{offer_wire}:6.6.133:0",
+            "0".repeat(32)
+        )
+        .into_bytes();
+
+        let mut core = HostCore::new(temp_pw, None, layout);
+        core.auto_approve = true;
+        let actions = core.handle_packet(&login_pkt, now);
+        let init_plain = match &actions[0] {
+            HostAction::SendPeer(p) => p.clone(),
+            _ => panic!("expected screen_init"),
+        };
+        let init_fields = decode_byte_array_fields_checked(&init_plain, Some(11)).unwrap();
+        let mut viewer_e2e =
+            crate::e2e::finalize_viewer_handshake(&viewer_offer_state, &init_fields[3]).unwrap();
+
+        let sealed_17 = viewer_e2e.cipher_mut().unwrap().seal(b"17", false);
+        core.handle_packet(&sealed_17, now);
+        assert!(core.e2e.is_enabled());
+        assert!(core.qos.rtt_ema_ms >= 20.0);
+        assert_eq!(core.max_in_flight_frames(), 3);
+
+        let raw = vec![0x1fu8; 4 * 4 * 2];
+        for expected_in_flight in 1..=3 {
+            let sent = core.send_frame(&raw).unwrap();
+            assert_eq!(sent.len(), 1);
+            assert_eq!(core.in_flight_frames, expected_in_flight);
+            assert!(core.waiting_ack);
+        }
+        assert!(!core.can_send_frame());
+        assert!(core.send_frame(&raw).unwrap().is_empty());
+
+        let rtt_before = core.qos.rtt_ema_ms;
+        for remaining in (0..3).rev() {
+            let sealed_18 = viewer_e2e.cipher_mut().unwrap().seal(b"18", false);
+            let ack_acts =
+                core.handle_packet(&sealed_18, Instant::now() + Duration::from_millis(60));
+            assert_eq!(ack_acts, vec![HostAction::RequestCapture]);
+            assert_eq!(core.in_flight_frames, remaining);
+            assert_eq!(core.waiting_ack, remaining > 0);
+        }
+        assert!(core.qos.rtt_ema_ms > rtt_before);
+
+        while core.qos.rtt_ema_ms >= 20.0 {
+            let sent = core.send_frame(&raw).unwrap();
+            assert_eq!(sent.len(), 1);
+            let sealed_18 = viewer_e2e.cipher_mut().unwrap().seal(b"18", false);
+            core.handle_packet(&sealed_18, Instant::now());
+        }
+        assert_eq!(core.max_in_flight_frames(), 2);
+
+        assert_eq!(core.send_frame(&raw).unwrap().len(), 1);
+        assert_eq!(core.in_flight_frames, 1);
+        assert_eq!(core.send_frame(&raw).unwrap().len(), 1);
+        assert_eq!(core.in_flight_frames, 2);
+        assert!(!core.can_send_frame());
+        assert!(core.send_frame(&raw).unwrap().is_empty());
+
+        core.expire_stale_in_flight(Instant::now() + Duration::from_millis(1500));
+        assert_eq!(core.in_flight_frames, 2);
+        assert!(core.waiting_ack);
+
+        core.expire_stale_in_flight(Instant::now() + Duration::from_secs(2));
+        assert_eq!(core.in_flight_frames, 0);
+        assert!(!core.waiting_ack);
+        assert!(core.can_send_frame());
+        assert_eq!(core.qos.oldest_in_flight_elapsed(Instant::now()), None);
+        assert_eq!(core.send_frame(&raw).unwrap().len(), 1);
+        assert_eq!(core.in_flight_frames, 1);
+
+        let f0 = vec![0u8; 320 * 240 * 2];
+        let mut f1 = f0.clone();
+        set_rgb555_rect(&mut f1, 320, 0, 0, 32, 32, 0x7C00);
+        let mut f2 = f1.clone();
+        set_rgb555_rect(&mut f2, 320, 64, 64, 32, 32, 0x03E0);
+        let mut f3 = f2.clone();
+        set_rgb555_rect(&mut f3, 320, 128, 128, 32, 32, 0x001F);
+        let mut f4 = f3.clone();
+        set_rgb555_rect(&mut f4, 320, 192, 128, 32, 32, 0x7FFF);
+        let sess_layout = DisplayLayout {
+            width: 320,
+            height: 240,
+            virtual_left: 0,
+            virtual_top: 0,
+            monitors: vec![MonitorRect {
+                left: 0,
+                top: 0,
+                right: 320,
+                bottom: 240,
+            }],
+        };
+        let mut backend = DesktopBackend::headless(320, 240);
+        backend.capturer = Box::new(ScriptedCapturer {
+            frames: vec![f0, f1, f2, f3, f4],
+            idx: 0,
+        });
+        let session = HostSession::new(temp_pw, None, sess_layout, backend);
+        session.set_auto_approve(true);
+        let (s_offer, s_viewer_state) =
+            crate::e2e::create_viewer_offer_for_password(nonce, temp_pw, "");
+        let s_login = format!(
+            "login:{nonce}:{proof}:1920:1080:7:15:15:30:16:111222333:E2E Sess:1:{}:x:conn:2:45:0:0:{s_offer}:6.6.133:0",
+            "0".repeat(32)
+        )
+        .into_bytes();
+        let s_actions = session.handle_peer_payload(&s_login).unwrap();
+        let s_init = match &s_actions[0] {
+            HostAction::SendPeer(p) => p.clone(),
+            _ => panic!("expected screen_init"),
+        };
+        let s_init_fields = decode_byte_array_fields_checked(&s_init, Some(11)).unwrap();
+        let mut s_viewer_e2e =
+            crate::e2e::finalize_viewer_handshake(&s_viewer_state, &s_init_fields[3]).unwrap();
+        let s_17 = s_viewer_e2e.cipher_mut().unwrap().seal(b"17", false);
+        session.handle_peer_payload(&s_17).unwrap();
+
+        assert_eq!(session.step_capture().unwrap().len(), 1);
+        assert_eq!(session.step_capture().unwrap().len(), 1);
+        assert_eq!(session.step_capture().unwrap().len(), 1);
+        assert!(session.status().waiting_ack);
+        assert!(session.step_capture().unwrap().is_empty());
+
+        let s_18 = s_viewer_e2e.cipher_mut().unwrap().seal(b"18", false);
+        session.handle_peer_payload(&s_18).unwrap();
+        assert!(session.status().waiting_ack);
+        assert_eq!(session.step_capture().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn test_high_res_1080p_high_entropy_jpeg_single_pass_sizing() {
+        let w = 1920u32;
+        let h = 1080u32;
+        let layout = DisplayLayout {
+            width: w,
+            height: h,
+            virtual_left: 0,
+            virtual_top: 0,
+            monitors: vec![MonitorRect {
+                left: 0,
+                top: 0,
+                right: w as i32,
+                bottom: h as i32,
+            }],
+        };
+        let mut core = HostCore::new("temp_pass", None, layout);
+        core.auto_approve = true;
+        core.qos.rtt_ema_ms = 10.0;
+        let now = Instant::now();
+        core.handle_packet(&sample_login_payload("temp_pass", "2", 1), now);
+        core.handle_packet(b"17", now);
+
+        let full_raw = rgb555_bytes_from_fn(w, h, |x, y| {
+            let block_x = x / 12;
+            let block_y = y / 12;
+            let mut hval = (block_x.wrapping_mul(374761393)) ^ (block_y.wrapping_mul(668265263));
+            hval = (hval ^ (hval >> 13)).wrapping_mul(1274126177);
+            let r5 = (((hval >> 10) + (x & 7)) & 0x1F) as u16;
+            let g5 = (((hval >> 5) + (y & 7)) & 0x1F) as u16;
+            let b5 = ((hval + ((x ^ y) & 7)) & 0x1F) as u16;
+            (r5 << 10) | (g5 << 5) | b5
+        });
+        assert!(is_high_entropy_rgb555(&full_raw, &[(0, 0, w, h)], w));
+
+        let sent = core.send_frame(&full_raw).unwrap();
+        let pkt = match &sent[0] {
+            HostAction::SendPeer(p) => p,
+            _ => panic!("expected SendPeer"),
+        };
+        assert!(pkt.len() <= MAX_SAFE_RELAY_FRAME_PAYLOAD);
+        let fields = decode_byte_array_fields_checked(pkt, Some(11)).unwrap();
+        assert!(fields[7].starts_with(b"\xff\xd8"));
+
+        let q75_pkt =
+            encode_host_frame_jpeg_atlas(&[(0, 0, w, h)], &full_raw, w, h, 1, 32, 75).unwrap();
+        let q75_fields = decode_byte_array_fields_checked(&q75_pkt, Some(11)).unwrap();
+        let q60_pkt =
+            encode_host_frame_jpeg_atlas(&[(0, 0, w, h)], &full_raw, w, h, 1, 32, 60).unwrap();
+        let q60_fields = decode_byte_array_fields_checked(&q60_pkt, Some(11)).unwrap();
+        let q50_pkt =
+            encode_host_frame_jpeg_atlas(&[(0, 0, w, h)], &full_raw, w, h, 1, 32, 50).unwrap();
+        let q50_fields = decode_byte_array_fields_checked(&q50_pkt, Some(11)).unwrap();
+        assert_eq!(fields[7].len(), q60_fields[7].len());
+        assert_eq!(q75_fields[7].len(), q50_fields[7].len());
+        assert!(
+            fields[7].len() > q50_fields[7].len(),
+            "expected Q=60 ({}) to fit in 1 pass without falling back to Q=50 ({})",
+            fields[7].len(),
+            q50_fields[7].len()
+        );
+
+        let tri = |v: u32| -> u16 {
+            let m = v % 480;
+            let val = if m < 240 { m } else { 479 - m };
+            (val / 8) as u16
+        };
+        let photo_raw = rgb555_bytes_from_fn(w, h, |x, y| {
+            let r5 = tri(x * 13 + y * 5);
+            let g5 = tri(x * 17 + y * 9 + 40);
+            let b5 = tri(x * 11 + y * 15 + 80);
+            (r5 << 10) | (g5 << 5) | b5
+        });
+        assert!(is_high_entropy_rgb555(&photo_raw, &[(0, 0, w, h)], w));
+        core.handle_packet(b"18", now + Duration::from_millis(10));
+        let sent_photo = core.send_frame(&photo_raw).unwrap();
+        let photo_pkt = match &sent_photo[0] {
+            HostAction::SendPeer(p) => p,
+            _ => panic!("expected SendPeer"),
+        };
+        assert!(photo_pkt.len() <= MAX_SAFE_RELAY_FRAME_PAYLOAD);
+        let photo_fields = decode_byte_array_fields_checked(photo_pkt, Some(11)).unwrap();
+        let photo_q75 =
+            encode_host_frame_jpeg_atlas(&[(0, 0, w, h)], &photo_raw, w, h, 2, 32, 75).unwrap();
+        let photo_q75_fields = decode_byte_array_fields_checked(&photo_q75, Some(11)).unwrap();
+        let photo_q60 =
+            encode_host_frame_jpeg_atlas(&[(0, 0, w, h)], &photo_raw, w, h, 2, 32, 60).unwrap();
+        let photo_q60_fields = decode_byte_array_fields_checked(&photo_q60, Some(11)).unwrap();
+        assert_eq!(photo_fields[7].len(), photo_q60_fields[7].len());
+        assert!(photo_fields[7].len() < photo_q75_fields[7].len());
+
+        let small_rect = (0, 0, 640, 480);
+        core.handle_packet(b"18", now + Duration::from_millis(20));
+        let sent_small = core.send_frame_rects(&[small_rect], &photo_raw).unwrap();
+        let small_pkt = match &sent_small[0] {
+            HostAction::SendPeer(p) => p,
+            _ => panic!("expected SendPeer"),
+        };
+        let small_fields = decode_byte_array_fields_checked(small_pkt, Some(11)).unwrap();
+        let small_q75 =
+            encode_host_frame_jpeg_atlas(&[small_rect], &photo_raw, w, h, 3, 32, 75).unwrap();
+        let small_q75_fields = decode_byte_array_fields_checked(&small_q75, Some(11)).unwrap();
+        assert_eq!(small_fields[7].len(), small_q75_fields[7].len());
+    }
+
+    #[test]
+    fn test_host_core_hybrid_h264_e2e_gating_motion_and_static_refresh() {
+        let w = 320u32;
+        let h = 240u32;
+        let layout = DisplayLayout {
+            width: w,
+            height: h,
+            virtual_left: 0,
+            virtual_top: 0,
+            monitors: vec![MonitorRect {
+                left: 0,
+                top: 0,
+                right: w as i32,
+                bottom: h as i32,
+            }],
+        };
+        let now = Instant::now();
+
+        let mut legacy = HostCore::new("temp_pass", None, layout.clone());
+        legacy.auto_approve = true;
+        legacy.handle_packet(&sample_login_payload("temp_pass", "2", 1), now);
+        legacy.handle_packet(b"17", now);
+        let cap_pkt = crate::video::encode_video_cap_packet(true, true);
+        let cap_acts = legacy.handle_packet(&cap_pkt, now);
+        assert!(cap_acts.is_empty());
+        assert!(!legacy.viewer_supports_h264);
+        assert!(!legacy.h264_mode_active);
+
+        let red_raw = rgb555_bytes_from_fn(w, h, |_, _| 0x7C00);
+        let green_raw = rgb555_bytes_from_fn(w, h, |_, _| 0x03E0);
+        for frame_raw in [&red_raw, &green_raw] {
+            let acts = legacy.send_frame(frame_raw).unwrap();
+            let pkt = match &acts[0] {
+                HostAction::SendPeer(p) => p,
+                _ => panic!("expected SendPeer"),
+            };
+            let fields = decode_byte_array_fields_checked(pkt, Some(11)).unwrap();
+            assert_eq!(fields[0], vec![1]);
+            legacy.handle_packet(b"18", now);
+        }
+
+        let nonce = "12345678";
+        let temp_pw = "temp_pass";
+        let proof = md5_hex_lower(format!("{}{}", nonce, temp_pw).as_bytes());
+        let (offer_wire, viewer_offer_state) =
+            crate::e2e::create_viewer_offer_for_password(nonce, temp_pw, "");
+        let e2e_login = format!(
+            "login:{nonce}:{proof}:1920:1080:7:15:15:30:16:111222333:E2E Viewer:1:{}:x:conn:2:45:0:0:{offer_wire}:6.6.133:0",
+            "0".repeat(32)
+        )
+        .into_bytes();
+
+        let mut core = HostCore::new(temp_pw, None, layout);
+        core.auto_approve = true;
+        let login_acts = core.handle_packet(&e2e_login, now);
+        let init_plain = match &login_acts[0] {
+            HostAction::SendPeer(p) => p.clone(),
+            _ => panic!("expected screen_init"),
+        };
+        let init_fields = decode_byte_array_fields_checked(&init_plain, Some(11)).unwrap();
+        let mut viewer_e2e =
+            crate::e2e::finalize_viewer_handshake(&viewer_offer_state, &init_fields[3]).unwrap();
+
+        let open_peer_pkt = |acts: &[HostAction], viewer: &mut crate::e2e::E2eNegotiationState| {
+            let sealed = match &acts[0] {
+                HostAction::SendPeer(p) => p,
+                _ => panic!("expected SendPeer"),
+            };
+            let (plain, _) = viewer.cipher_mut().unwrap().open(sealed).unwrap();
+            plain
+        };
+        let _ = open_peer_pkt(&login_acts[1..2], &mut viewer_e2e);
+
+        let sealed_cap = viewer_e2e.cipher_mut().unwrap().seal(&cap_pkt, false);
+        core.handle_packet(&sealed_cap, now);
+        assert!(core.viewer_supports_h264);
+        assert!(!core.h264_mode_active);
+
+        let sealed_17 = viewer_e2e.cipher_mut().unwrap().seal(b"17", false);
+        core.handle_packet(&sealed_17, now);
+        assert_eq!(core.phase, HostPhase::Streaming);
+
+        let first_acts = core.send_frame(&red_raw).unwrap();
+        let first_plain = open_peer_pkt(&first_acts, &mut viewer_e2e);
+        let first_fields = decode_byte_array_fields_checked(&first_plain, Some(11)).unwrap();
+        assert_eq!(first_fields[0], vec![1]);
+        assert!(!core.h264_mode_active);
+        let sealed_18 = viewer_e2e.cipher_mut().unwrap().seal(b"18", false);
+        core.handle_packet(&sealed_18, now);
+
+        let small_acts = core
+            .send_frame_rects(&[(0, 0, 32, 32)], &green_raw)
+            .unwrap();
+        let small_plain = open_peer_pkt(&small_acts, &mut viewer_e2e);
+        let small_fields = decode_byte_array_fields_checked(&small_plain, Some(11)).unwrap();
+        assert_eq!(small_fields[0], vec![1]);
+        assert!(!core.h264_mode_active);
+        let sealed_18 = viewer_e2e.cipher_mut().unwrap().seal(b"18", false);
+        core.handle_packet(&sealed_18, now);
+
+        let motion1_acts = core.send_frame(&red_raw).unwrap();
+        let motion1_plain = open_peer_pkt(&motion1_acts, &mut viewer_e2e);
+        assert_eq!(
+            decode_byte_array_fields_checked(&motion1_plain, Some(11)).unwrap()[0],
+            vec![1]
+        );
+        assert!(!core.h264_mode_active);
+        let sealed_18 = viewer_e2e.cipher_mut().unwrap().seal(b"18", false);
+        core.handle_packet(&sealed_18, now);
+
+        if crate::video::H264Encoder::new().is_some() {
+            let motion2_acts = core.send_frame(&green_raw).unwrap();
+            let motion2_plain = open_peer_pkt(&motion2_acts, &mut viewer_e2e);
+            let motion2_fields = decode_byte_array_fields_checked(&motion2_plain, Some(4)).unwrap();
+            assert_eq!(motion2_fields[0], vec![crate::video::PACKET_VIDEO_H264]);
+            let h264_kf = crate::video::decode_video_h264_packet(&motion2_fields).unwrap();
+            assert!(h264_kf.is_keyframe);
+            assert!(!h264_kf.avcc.is_empty());
+            assert!(core.h264_mode_active);
+            let sealed_18 = viewer_e2e.cipher_mut().unwrap().seal(b"18", false);
+            core.handle_packet(&sealed_18, now);
+
+            let blue_raw = rgb555_bytes_from_fn(w, h, |_, _| 0x001F);
+            let motion3_acts = core.send_frame(&blue_raw).unwrap();
+            let motion3_plain = open_peer_pkt(&motion3_acts, &mut viewer_e2e);
+            let motion3_fields = decode_byte_array_fields_checked(&motion3_plain, Some(4)).unwrap();
+            let h264_p = crate::video::decode_video_h264_packet(&motion3_fields).unwrap();
+            assert!(!h264_p.is_keyframe);
+            assert!(core.h264_mode_active);
+            let sealed_18 = viewer_e2e.cipher_mut().unwrap().seal(b"18", false);
+            core.handle_packet(&sealed_18, now);
+
+            let sealed_req_kf = viewer_e2e.cipher_mut().unwrap().seal(&cap_pkt, false);
+            let req_acts = core.handle_packet(&sealed_req_kf, now);
+            assert_eq!(req_acts, vec![HostAction::RequestCapture]);
+
+            let motion4_acts = core.send_frame(&red_raw).unwrap();
+            let motion4_plain = open_peer_pkt(&motion4_acts, &mut viewer_e2e);
+            let motion4_fields = decode_byte_array_fields_checked(&motion4_plain, Some(4)).unwrap();
+            let h264_kf2 = crate::video::decode_video_h264_packet(&motion4_fields).unwrap();
+            assert!(h264_kf2.is_keyframe);
+            let sealed_18 = viewer_e2e.cipher_mut().unwrap().seal(b"18", false);
+            core.handle_packet(&sealed_18, now);
+
+            let motion_t = core.h264_last_motion_at.unwrap();
+            assert!(core
+                .send_static_refresh_if_needed(&red_raw, motion_t + Duration::from_millis(100))
+                .unwrap()
+                .is_empty());
+            assert!(core.h264_mode_active);
+
+            let refresh_acts = core
+                .send_static_refresh_if_needed(&red_raw, motion_t + Duration::from_millis(400))
+                .unwrap();
+            assert_eq!(refresh_acts.len(), 1);
+            let refresh_plain = open_peer_pkt(&refresh_acts, &mut viewer_e2e);
+            let refresh_fields =
+                decode_byte_array_fields_checked(&refresh_plain, Some(11)).unwrap();
+            assert_eq!(refresh_fields[0], vec![1]);
+            assert!(!core.h264_mode_active);
+            assert!(core
+                .send_static_refresh_if_needed(&red_raw, motion_t + Duration::from_millis(500))
+                .unwrap()
+                .is_empty());
+
+            let sealed_18 = viewer_e2e.cipher_mut().unwrap().seal(b"18", false);
+            core.handle_packet(&sealed_18, now);
+            let small2_acts = core
+                .send_frame_rects(&[(0, 0, 32, 32)], &green_raw)
+                .unwrap();
+            let small2_plain = open_peer_pkt(&small2_acts, &mut viewer_e2e);
+            assert_eq!(
+                decode_byte_array_fields_checked(&small2_plain, Some(11)).unwrap()[0],
+                vec![1]
+            );
+        }
+
+        let new_layout = DisplayLayout {
+            width: 640,
+            height: 480,
+            virtual_left: 0,
+            virtual_top: 0,
+            monitors: vec![MonitorRect {
+                left: 0,
+                top: 0,
+                right: 640,
+                bottom: 480,
+            }],
+        };
+        core.update_layout(new_layout);
+        assert!(core.viewer_supports_h264);
+        assert!(!core.h264_mode_active);
+
+        let sealed_19 = viewer_e2e.cipher_mut().unwrap().seal(b"19", false);
+        core.handle_packet(&sealed_19, now);
+        assert!(!core.viewer_supports_h264);
+        assert!(!core.h264_mode_active);
     }
 }

@@ -386,6 +386,15 @@ fn test_portal_http_pre_body_guards_bootstrap_cookie_and_header_hardening() {
 #[test]
 fn test_mcp_mandatory_auth_network_isolation_and_secret_redaction() {
     let session = ControlSession::new();
+    let temp_creds = std::env::temp_dir().join(format!(
+        "ultradesk-mcp-auth-test-creds-{}.json",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&temp_creds);
+    {
+        let mut guard = session.inner.lock().unwrap();
+        guard.credentials_path = temp_creds.clone();
+    }
     let _ = session.update_saved_credentials("987654321", "TopSecretPartnerPass!", true);
 
     assert!(McpServer::bind("127.0.0.1", 0, session.clone(), Some("   ".to_string())).is_err());
@@ -475,6 +484,7 @@ fn test_mcp_mandatory_auth_network_isolation_and_secret_redaction() {
 
     shutdown.store(true, Ordering::SeqCst);
     let _ = handle.join();
+    let _ = std::fs::remove_file(&temp_creds);
 }
 
 #[test]

@@ -20,6 +20,7 @@ pub mod screen;
 pub mod server;
 pub mod session;
 pub mod updater;
+pub mod video;
 
 pub use gui::run_clipboard_sync_tick;
 
