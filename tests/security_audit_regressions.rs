@@ -179,7 +179,8 @@ fn test_portal_server_auth_csrf_and_file_confinement() {
     );
     assert!(cross_site_get.starts_with("HTTP/1.1 403 Forbidden"));
 
-    let body_file_path = format!(r#"{{"file_path":"{}"}}"#, secret_local_file.display());
+    let body_file_path =
+        serde_json::json!({ "file_path": secret_local_file.to_string_lossy() }).to_string();
     let send_path_resp = raw_http_request(
         port,
         &format!(
