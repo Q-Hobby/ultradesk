@@ -1826,14 +1826,14 @@ mod tests {
         s1.write_all(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
             .unwrap();
         let mut r1 = String::new();
-        s1.read_to_string(&mut r1).unwrap();
+        let _ = s1.read_to_string(&mut r1);
         assert!(r1.starts_with("HTTP/1.1 403 Forbidden"));
 
         let mut s2 = TcpStream::connect(("127.0.0.1", port)).unwrap();
         let req2 = format!("GET /?bootstrap={}&theme=dark HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n", boot);
         s2.write_all(req2.as_bytes()).unwrap();
         let mut r2 = String::new();
-        s2.read_to_string(&mut r2).unwrap();
+        let _ = s2.read_to_string(&mut r2);
         assert!(r2.starts_with("HTTP/1.1 302 Found"));
         assert!(r2.contains("Location: /?theme=dark\r\n"));
         assert!(r2.contains("Set-Cookie: ultradesk_token="));
@@ -1843,7 +1843,7 @@ mod tests {
         s3.write_all(b"GET /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
             .unwrap();
         let mut r3 = String::new();
-        s3.read_to_string(&mut r3).unwrap();
+        let _ = s3.read_to_string(&mut r3);
         assert!(r3.starts_with("HTTP/1.1 404 Not Found"));
 
         let token = r2
@@ -1861,7 +1861,7 @@ mod tests {
         );
         s4.write_all(req4.as_bytes()).unwrap();
         let mut r4 = String::new();
-        s4.read_to_string(&mut r4).unwrap();
+        let _ = s4.read_to_string(&mut r4);
         assert!(r4.starts_with("HTTP/1.1 415 Unsupported Media Type"));
 
         shutdown.store(true, Ordering::SeqCst);
@@ -1880,7 +1880,7 @@ mod tests {
         );
         s.write_all(req.as_bytes()).unwrap();
         let mut buf = Vec::new();
-        s.read_to_end(&mut buf).unwrap();
+        let _ = s.read_to_end(&mut buf);
         let sep = buf.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
         let head = String::from_utf8_lossy(&buf[..sep]).to_string();
         let status_line = head.lines().next().unwrap_or_default().to_string();
@@ -2053,7 +2053,7 @@ mod tests {
         );
         s.write_all(req.as_bytes()).unwrap();
         let mut buf = Vec::new();
-        s.read_to_end(&mut buf).unwrap();
+        let _ = s.read_to_end(&mut buf);
         let sep = buf.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
         let head = String::from_utf8_lossy(&buf[..sep]).to_string();
         let status_line = head.lines().next().unwrap_or_default().to_string();

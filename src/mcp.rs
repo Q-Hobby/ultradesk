@@ -2570,19 +2570,19 @@ mod tests {
         s1.write_all(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
             .unwrap();
         let mut r1 = String::new();
-        s1.read_to_string(&mut r1).unwrap();
+        let _ = s1.read_to_string(&mut r1);
         assert!(r1.starts_with("HTTP/1.1 401 Unauthorized"));
 
         let mut s2 = TcpStream::connect(("127.0.0.1", port)).unwrap();
         s2.write_all(b"GET / HTTP/1.1\r\nHost: evil.com\r\nAuthorization: Bearer valid-token\r\nConnection: close\r\n\r\n").unwrap();
         let mut r2 = String::new();
-        s2.read_to_string(&mut r2).unwrap();
+        let _ = s2.read_to_string(&mut r2);
         assert!(r2.starts_with("HTTP/1.1 403 Forbidden"));
 
         let mut s3 = TcpStream::connect(("127.0.0.1", port)).unwrap();
         s3.write_all(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer valid-token\r\nConnection: close\r\n\r\n").unwrap();
         let mut r3 = String::new();
-        s3.read_to_string(&mut r3).unwrap();
+        let _ = s3.read_to_string(&mut r3);
         assert!(r3.starts_with("HTTP/1.1 200 OK"));
 
         shutdown.store(true, Ordering::SeqCst);

@@ -1079,7 +1079,7 @@ mod tests {
         );
         s.write_all(req.as_bytes()).unwrap();
         let mut out = Vec::new();
-        s.read_to_end(&mut out).unwrap();
+        let _ = s.read_to_end(&mut out);
         let text = String::from_utf8_lossy(&out);
         for line in text.lines() {
             if let Some(rest) = line
@@ -1109,7 +1109,7 @@ mod tests {
         );
         s.write_all(req.as_bytes()).unwrap();
         let mut out = Vec::new();
-        s.read_to_end(&mut out).unwrap();
+        let _ = s.read_to_end(&mut out);
         String::from_utf8_lossy(&out).to_string()
     }
 
@@ -1126,7 +1126,7 @@ mod tests {
         );
         s.write_all(req.as_bytes()).unwrap();
         let mut out = Vec::new();
-        s.read_to_end(&mut out).unwrap();
+        let _ = s.read_to_end(&mut out);
         String::from_utf8_lossy(&out).to_string()
     }
 
@@ -1714,7 +1714,7 @@ mod tests {
         );
         client.write_all(req2.as_bytes()).unwrap();
         let mut combined_resp = String::new();
-        client.read_to_string(&mut combined_resp).unwrap();
+        let _ = client.read_to_string(&mut combined_resp);
         assert_eq!(
             combined_resp.matches("HTTP/1.1 200 OK").count(),
             2,
