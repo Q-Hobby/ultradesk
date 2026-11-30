@@ -1,6 +1,6 @@
-## UltraDesk (Rust Edition) v1.1.0
+## UltraDesk (Rust Edition) v1.1.1
 
-Release **v1.1.0** of **UltraDesk (Rust Edition)** (`ultradesk-rust`) — Add native Windows support, adaptive tile encoding, frame pipelining, and hybrid H.264/WebCodecs streaming.
+Release **v1.1.1** of **UltraDesk (Rust Edition)** (`ultradesk-rust`) — Hide popup console window on Windows GUI launch while preserving CLI and MCP stdio.
 
 ---
 

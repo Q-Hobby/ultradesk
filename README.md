@@ -68,8 +68,8 @@ You can install prebuilt packages from the [GitHub Releases](https://github.com/
 #### Install with `.dmg` (Recommended)
 
 1. Download the `.dmg` installer for your Mac from [GitHub Releases](https://github.com/dtrh95/ultradesk/releases):
-   - **Apple Silicon (`arm64`)**: `ultradesk-rust-v1.1.0-arm64-macos.dmg`
-   - **Intel Mac (`x86_64`)**: `ultradesk-rust-v1.1.0-x86_64-macos.dmg`
+   - **Apple Silicon (`arm64`)**: `ultradesk-rust-v1.1.1-arm64-macos.dmg`
+   - **Intel Mac (`x86_64`)**: `ultradesk-rust-v1.1.1-x86_64-macos.dmg`
 2. Open the downloaded `.dmg` file and drag **UltraDesk.app** into your **Applications** folder.
 3. On first launch, if macOS displays an unverified developer prompt, run the following command in **Terminal** to clear the quarantine flag and open the app:
 
@@ -85,12 +85,12 @@ open /Applications/UltraDesk.app
 ### 2. Windows (`x86_64` & `arm64`)
 
 1. Download the `.zip` archive for your CPU architecture from [GitHub Releases](https://github.com/dtrh95/ultradesk/releases):
-   - **64-bit Intel/AMD (`x86_64`)**: `ultradesk-rust-v1.1.0-x86_64-windows.zip`
-   - **Windows on ARM (`arm64`)**: `ultradesk-rust-v1.1.0-arm64-windows.zip`
+   - **64-bit Intel/AMD (`x86_64`)**: `ultradesk-rust-v1.1.1-x86_64-windows.zip`
+   - **Windows on ARM (`arm64`)**: `ultradesk-rust-v1.1.1-arm64-windows.zip`
 2. Extract the archive into a folder, keep `ultradesk-rust.exe`, `viewer.html`, and `8bit.dat` in the same directory, and run `ultradesk-rust.exe`.
 
 ```powershell
-Expand-Archive -Path .\ultradesk-rust-v1.1.0-x86_64-windows.zip -DestinationPath .\UltraDesk
+Expand-Archive -Path .\ultradesk-rust-v1.1.1-x86_64-windows.zip -DestinationPath .\UltraDesk
 .\UltraDesk\ultradesk-rust.exe
 ```
 
@@ -115,8 +115,8 @@ sudo apt install -y ultradesk-rust
 
 ```bash
 CODENAME=$(. /etc/os-release && echo "${UBUNTU_CODENAME:-${VERSION_CODENAME:-bookworm}}")
-curl -fLO "https://github.com/dtrh95/ultradesk/releases/latest/download/ultradesk-rust_1.1.0-1_amd64_${CODENAME}.deb"
-sudo apt install -y "./ultradesk-rust_1.1.0-1_amd64_${CODENAME}.deb"
+curl -fLO "https://github.com/dtrh95/ultradesk/releases/latest/download/ultradesk-rust_1.1.1-1_amd64_${CODENAME}.deb"
+sudo apt install -y "./ultradesk-rust_1.1.1-1_amd64_${CODENAME}.deb"
 ```
 
 ---
@@ -125,7 +125,7 @@ sudo apt install -y "./ultradesk-rust_1.1.0-1_amd64_${CODENAME}.deb"
 
 ```bash
 RELEASEVER=$(rpm -E %fedora)
-sudo dnf install -y "https://github.com/dtrh95/ultradesk/releases/latest/download/ultradesk-rust-1.1.0-1.fc${RELEASEVER}.x86_64.${RELEASEVER}.rpm"
+sudo dnf install -y "https://github.com/dtrh95/ultradesk/releases/latest/download/ultradesk-rust-1.1.1-1.fc${RELEASEVER}.x86_64.${RELEASEVER}.rpm"
 ```
 
 ---
@@ -133,7 +133,7 @@ sudo dnf install -y "https://github.com/dtrh95/ultradesk/releases/latest/downloa
 ### 5. openSUSE Tumbleweed and Leap
 
 ```bash
-sudo zypper install -y "https://github.com/dtrh95/ultradesk/releases/latest/download/ultradesk-rust-1.1.0-1.x86_64.tumbleweed.rpm"
+sudo zypper install -y "https://github.com/dtrh95/ultradesk/releases/latest/download/ultradesk-rust-1.1.1-1.x86_64.tumbleweed.rpm"
 ```
 
 ---
@@ -141,9 +141,9 @@ sudo zypper install -y "https://github.com/dtrh95/ultradesk/releases/latest/down
 ### 6. Arch Linux, Manjaro, and EndeavourOS
 
 ```bash
-curl -fLO "https://github.com/dtrh95/ultradesk/releases/latest/download/ultradesk-rust-v1.1.0-x86_64-archlinux.tar.zst"
+curl -fLO "https://github.com/dtrh95/ultradesk/releases/latest/download/ultradesk-rust-v1.1.1-x86_64-archlinux.tar.zst"
 sudo pacman -S --needed --noconfirm openssl libxcb zstd gtk3 webkit2gtk-4.1 libsoup3
-sudo tar --zstd -xvf ultradesk-rust-v1.1.0-x86_64-archlinux.tar.zst -C /
+sudo tar --zstd -xvf ultradesk-rust-v1.1.1-x86_64-archlinux.tar.zst -C /
 ```
 
 ---
@@ -230,7 +230,7 @@ On macOS, you can package a standalone `UltraDesk.app` and `.dmg` installer:
 ARCH=$(uname -m)
 TARGET=$(rustc -vV | sed -n 's/host: //p')
 cargo build --release --target "${TARGET}"
-./packaging/macos/package-macos.sh "${TARGET}" "${ARCH}" "v1.1.0"
+./packaging/macos/package-macos.sh "${TARGET}" "${ARCH}" "v1.1.1"
 ```
 
 On Windows, you can compile the release binary and create a distributable `.zip` archive in PowerShell:
@@ -239,7 +239,7 @@ On Windows, you can compile the release binary and create a distributable `.zip`
 $Arch = if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { 'arm64' } else { 'x86_64' }
 $Target = if ($Arch -eq 'arm64') { 'aarch64-pc-windows-msvc' } else { 'x86_64-pc-windows-msvc' }
 cargo build --release --locked --target $Target
-powershell -ExecutionPolicy Bypass -File packaging\windows\package-windows.ps1 -Target $Target -Arch $Arch -Version v1.1.0
+powershell -ExecutionPolicy Bypass -File packaging\windows\package-windows.ps1 -Target $Target -Arch $Arch -Version v1.1.1
 ```
 
 ---
