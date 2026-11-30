@@ -223,6 +223,9 @@ pub fn build_windows_update_cmd(
 #[cfg(not(target_os = "windows"))]
 pub fn init_dpi_awareness() {}
 
+#[cfg(not(target_os = "windows"))]
+pub fn attach_parent_console() {}
+
 pub fn configure_no_window(cmd: &mut std::process::Command) {
     #[cfg(target_os = "windows")]
     {
@@ -249,6 +252,10 @@ mod win32 {
     const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
     const CF_UNICODETEXT: u32 = 13;
     const GMEM_MOVEABLE: u32 = 0x0002;
+    const ATTACH_PARENT_PROCESS: u32 = u32::MAX;
+    const STD_INPUT_HANDLE: u32 = (-10i32) as u32;
+    const STD_OUTPUT_HANDLE: u32 = (-11i32) as u32;
+    const STD_ERROR_HANDLE: u32 = (-12i32) as u32;
 
     const SM_CXSCREEN: i32 = 0;
     const SM_CYSCREEN: i32 = 1;
@@ -413,6 +420,9 @@ mod win32 {
 
     #[link(name = "kernel32")]
     extern "system" {
+        fn AttachConsole(dw_process_id: u32) -> i32;
+        fn GetStdHandle(n_std_handle: u32) -> *mut c_void;
+        fn SetStdHandle(n_std_handle: u32, h_handle: *mut c_void) -> i32;
         fn GetModuleHandleW(lp_module_name: *const u16) -> *mut c_void;
         fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const std::ffi::c_char) -> FarProc;
         fn GlobalAlloc(u_flags: u32, dw_bytes: usize) -> *mut c_void;
@@ -509,6 +519,28 @@ mod win32 {
                 }
             }
             let _ = SetProcessDPIAware();
+        }
+    }
+
+    pub fn attach_parent_console() {
+        let invalid = (-1isize) as *mut c_void;
+        let is_valid = |h: *mut c_void| !h.is_null() && h != invalid;
+        unsafe {
+            let saved = [
+                (STD_INPUT_HANDLE, GetStdHandle(STD_INPUT_HANDLE)),
+                (STD_OUTPUT_HANDLE, GetStdHandle(STD_OUTPUT_HANDLE)),
+                (STD_ERROR_HANDLE, GetStdHandle(STD_ERROR_HANDLE)),
+            ];
+            if saved.iter().all(|&(_, h)| is_valid(h)) {
+                return;
+            }
+            if AttachConsole(ATTACH_PARENT_PROCESS) != 0 {
+                for &(id, handle) in &saved {
+                    if is_valid(handle) {
+                        let _ = SetStdHandle(id, handle);
+                    }
+                }
+            }
         }
     }
 
@@ -1173,8 +1205,8 @@ mod win32 {
 
 #[cfg(target_os = "windows")]
 pub use win32::{
-    fill_os_random, get_clipboard_text, init_dpi_awareness, set_clipboard_text, wait_pipe_readable,
-    WindowsCapturer, WindowsInjector,
+    attach_parent_console, fill_os_random, get_clipboard_text, init_dpi_awareness,
+    set_clipboard_text, wait_pipe_readable, WindowsCapturer, WindowsInjector,
 };
 
 #[cfg(test)]

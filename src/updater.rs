@@ -1442,12 +1442,19 @@ impl UpdateEngine {
                 .map(|v| !v.trim().is_empty())
                 .unwrap_or(false);
 
-        let has_pkexec = Command::new("which")
-            .arg("pkexec")
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false)
-            || Path::new("/usr/bin/pkexec").exists();
+        let has_pkexec = {
+            #[cfg(unix)]
+            {
+                Command::new("which")
+                    .arg("pkexec")
+                    .output()
+                    .map(|o| o.status.success())
+                    .unwrap_or(false)
+                    || Path::new("/usr/bin/pkexec").exists()
+            }
+            #[cfg(not(unix))]
+            false
+        };
 
         match &plan.target {
             InstallTarget::UbuntuDeb { .. } | InstallTarget::DebianDeb { .. } => {

@@ -1,3 +1,5 @@
+#![cfg_attr(all(target_os = "windows", not(test)), windows_subsystem = "windows")]
+
 use std::env;
 use std::fs;
 use std::path::PathBuf;
@@ -308,6 +310,9 @@ fn open_url_in_browser(url: &str) -> bool {
 fn main() {
     ultradesk_rust::windows::init_dpi_awareness();
     let args = parse_args();
+    if args.subcommand.is_some() || args.no_gui || args.mcp_enabled || args.mcp_port.is_some() {
+        ultradesk_rust::windows::attach_parent_console();
+    }
 
     if let Some(ref sub) = args.subcommand {
         if sub == "help" {
