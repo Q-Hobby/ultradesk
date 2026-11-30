@@ -1,5 +1,5 @@
 Name:           ultradesk-rust
-Version:        1.0.10
+Version:        1.1.0
 Release:        1
 Summary:        Remote desktop controller and host for Linux (Rust Edition)
 License:        MIT
@@ -65,7 +65,8 @@ elif [ $1 -eq 2 ]; then
 fi
 
 %changelog
-* Mon Nov 16 2026 Hieu Doan <dtrunghieu96@gmail.com> - 1.0.10-1
+* Mon Nov 30 2026 Hieu Doan <dtrunghieu96@gmail.com> - 1.1.0-1
+- Add native Windows support, adaptive tile encoding, frame pipelining, and hybrid H.264/WebCodecs streaming
 - Fix full-screen modal JPEG atlas strip rendering and Rust 1.100 Clippy compatibility
 - Harden E2E anti-downgrade, host/portal/MCP security boundaries, verified updater checksums, and UltraViewer Windows 6.6.133 compatibility
 - Consolidate macOS TCC permission prompts, in-process CoreGraphics screen capture, and stable bundle ID signing

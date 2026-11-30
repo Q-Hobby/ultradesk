@@ -1,6 +1,6 @@
-## UltraDesk (Rust Edition) v1.0.10
+## UltraDesk (Rust Edition) v1.1.0
 
-Release **v1.0.10** of **UltraDesk (Rust Edition)** (`ultradesk-rust`). Fixes full-screen modal JPEG atlas strip rendering and Rust 1.100 Clippy compatibility.
+Release **v1.1.0** of **UltraDesk (Rust Edition)** (`ultradesk-rust`) — Add native Windows support, adaptive tile encoding, frame pipelining, and hybrid H.264/WebCodecs streaming.
 
 ---
 
@@ -25,11 +25,12 @@ Release **v1.0.10** of **UltraDesk (Rust Edition)** (`ultradesk-rust`). Fixes fu
   - Hardware cursor shape decoding (PNG & DIB bitmaps), hotspot coordinate mapping, and deduplicated LRU cursor cache.
   - Full remote input forwarding: mouse movement/buttons/wheel, binary virtual-key keyboard events, Unicode text packets (`VK_PACKET`), and special keys (`Super`, `Ctrl+Alt+Del`, `F9` monitor cycling).
 - **Host (Screen Sharing) Mode**:
+  - **Windows Backend**: Native GDI (`BitBlt` + `CreateDIBSection`) multi-monitor capture, `SendInput` mouse/keyboard/Unicode injection, Per-Monitor V2 DPI awareness, Win32 `CF_UNICODETEXT` clipboard sync, `BCryptGenRandom` CSPRNG, and WebView2 native window (`x86_64` & `arm64` portable `.zip`).
   - **X11 Backend**: Zero-copy MIT-SHM screen capture, RandR multi-monitor enumeration, and XTEST input injection.
   - **Wayland Backend**: Native `grim` screen capture + `/dev/uinput` virtual keyboard/mouse synthesis.
   - **macOS Backend**: In-process CoreGraphics (`CGDisplayCreateImage`) screen capture, `CGEvent` input synthesis, consolidated JIT TCC permission onboarding, and bundle-identifier code signing.
   - Ephemeral 8-digit temporary password per session and optional persistent **Master Password** for unattended access.
-  - Adaptive HopToDesk-inspired video QoS and dirty-tile diffing.
+  - **High-FPS Streaming Pipeline**: 64x64 dirty-tile diffing, adaptive Zstd / JPEG atlas encoding, bounded sliding-window frame pipelining with FIFO RTT QoS, and hybrid low-latency H.264 (`VAAPI`, `NVENC`, `AMF`, `QSV`, `VideoToolbox`, `libx264`) + WebCodecs hardware decoding.
 
 #### 2. Security & Cryptography Hardening
 - **End-to-End Encryption (`UDE2E1`)**:
@@ -49,7 +50,7 @@ Release **v1.0.10** of **UltraDesk (Rust Edition)** (`ultradesk-rust`). Fixes fu
 - **Chunked File Transfer & Live Chat**: Modern and legacy wire protocol support for bidirectional file transfers and instant chat.
 - **Multi-Monitor Selection**: Single monitor, monitor subset, or full virtual desktop view in both Viewer and Host modes.
 
-#### 4. Desktop UI & Multi-Distro Packaging
-- Native **GTK3 / WebKit2GTK (`tao` + `wry` + `muda`)** desktop window with automatic browser fallback (`--open-browser` / `--no-gui`).
+#### 4. Desktop UI & Multi-Platform Packaging
+- Native desktop windows via **GTK3 / WebKit2GTK** (Linux), **WKWebView** (macOS), and **WebView2** (Windows) powered by `tao` + `wry` + `muda`, with automatic browser fallback (`--open-browser` / `--no-gui`).
 - **8 Built-in Themes**: One Dark, One Light, VS Code Dark+, VS Code Light+, Gruvbox Dark, Gruvbox Light, Auto (System Time), and Auto (OS Theme), with bilingual **English / Vietnamese** localization.
-- Automated builds and package repositories for **Debian** (`bookworm`, `trixie`, `forky`, `sid`), **Ubuntu** (`jammy`, `noble`, `questing`, `resolute`), **Fedora** (`43`, `44`, `45`, `rawhide`), **openSUSE Tumbleweed**, **Arch Linux** (`.tar.zst` / `PKGBUILD`), and **NixOS** (`flake.nix`).
+- Automated builds and package repositories for **Windows** (`x86_64`, `arm64` portable `.zip`), **macOS** (`arm64`, `x86_64` `.dmg`), **Debian** (`bookworm`, `trixie`, `forky`, `sid`), **Ubuntu** (`jammy`, `noble`, `questing`, `resolute`), **Fedora** (`43`, `44`, `45`, `rawhide`), **openSUSE Tumbleweed**, **Arch Linux** (`.tar.zst` / `PKGBUILD`), and **NixOS** (`flake.nix`).

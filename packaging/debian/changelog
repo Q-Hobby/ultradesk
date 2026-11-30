@@ -1,5 +1,6 @@
-ultradesk-rust (1.0.10-1) unstable; urgency=medium
+ultradesk-rust (1.1.0-1) unstable; urgency=medium
 
+  * Add native Windows support, adaptive tile encoding, frame pipelining, and hybrid H.264/WebCodecs streaming
   * Fix full-screen modal JPEG atlas strip rendering and Rust 1.100 Clippy compatibility
   * Harden E2E anti-downgrade, host/portal/MCP security boundaries, verified updater checksums, and UltraViewer Windows 6.6.133 compatibility
   * Consolidate macOS TCC permission prompts, in-process CoreGraphics screen capture, and stable bundle ID signing
@@ -14,4 +15,4 @@ ultradesk-rust (1.0.10-1) unstable; urgency=medium
   * Support screen streaming, remote input, audio, clipboard sync, and file transfer
   * Add bilingual VI/EN portal and collapsible session toolbar
 
- -- Hieu Doan <dtrunghieu96@gmail.com>  Mon, 16 Nov 2026 12:34:08 +0700
+ -- Hieu Doan <dtrunghieu96@gmail.com>  Mon, 30 Nov 2026 13:19:25 +0700

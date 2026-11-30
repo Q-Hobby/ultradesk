@@ -96,6 +96,11 @@ readme = re.sub(
     rf'\g<1>{new_ver}\g<2>',
     readme,
 )
+readme = re.sub(
+    r'(package-windows\.ps1 -Target \$Target -Arch \$Arch -Version v)[0-9]+\.[0-9]+\.[0-9]+',
+    rf'\g<1>{new_ver}',
+    readme,
+)
 readme_path.write_text(readme, encoding="utf-8")
 
 notes_path = root / "RELEASE_NOTES.md"
@@ -217,6 +222,17 @@ macos_sh = re.sub(
 )
 macos_sh_path.write_text(macos_sh, encoding="utf-8")
 
+win_ps1_path = root / "packaging" / "windows" / "package-windows.ps1"
+if win_ps1_path.exists():
+    win_ps1 = win_ps1_path.read_text(encoding="utf-8")
+    win_ps1 = re.sub(
+        r"(\[string\]\$Version = 'v)[0-9]+\.[0-9]+\.[0-9]+(')",
+        rf"\g<1>{new_ver}\g<2>",
+        win_ps1,
+        count=1,
+    )
+    win_ps1_path.write_text(win_ps1, encoding="utf-8")
+
 rpm_date = datetime.date.today().strftime("%a %b %d %Y")
 rpm_bullet = f"- {summary}"
 for spec_rel in [
@@ -255,7 +271,8 @@ checks = {
     "web/package.json": json.loads(pkg_json_path.read_text())["version"] == new_ver,
     "web/package-lock.json": json.loads(pkg_lock_path.read_text())["version"] == new_ver,
     "README.md": f"ultradesk-rust-v{new_ver}" in readme_path.read_text()
-    and f'package-macos.sh "${{TARGET}}" "${{ARCH}}" "v{new_ver}"' in readme_path.read_text(),
+    and f'package-macos.sh "${{TARGET}}" "${{ARCH}}" "v{new_ver}"' in readme_path.read_text()
+    and f"package-windows.ps1 -Target $Target -Arch $Arch -Version v{new_ver}" in readme_path.read_text(),
     "RELEASE_NOTES.md": f"## UltraDesk (Rust Edition) v{new_ver}" in notes_path.read_text(),
     "io.github.ultradesk.UltraDesk.metainfo.xml": f'version="{new_ver}"' in metainfo_path.read_text(),
     "nix/packages/ultradesk-rust/default.nix": f'version = "{new_ver}";' in nix_path.read_text(),
@@ -263,6 +280,7 @@ checks = {
     "packaging/debian/changelog": f"ultradesk-rust ({new_ver}-1)" in deb_changelog_path.read_text(),
     "packaging/macos/Info.plist": f"<string>{new_ver}</string>" in plist_path.read_text(),
     "packaging/macos/package-macos.sh": f"v{new_ver}" in macos_sh_path.read_text(),
+    "packaging/windows/package-windows.ps1": f"v{new_ver}" in win_ps1_path.read_text(),
     "packaging/rpm/fedora/ultradesk-rust.spec": f"Version:        {new_ver}" in (root / "packaging/rpm/fedora/ultradesk-rust.spec").read_text(),
     "packaging/rpm/opensuse/ultradesk-rust.spec": f"Version:        {new_ver}" in (root / "packaging/rpm/opensuse/ultradesk-rust.spec").read_text(),
 }
@@ -270,5 +288,5 @@ failed = [k for k, ok in checks.items() if not ok]
 if failed:
     raise SystemExit(f"Version verification failed for: {', '.join(failed)}")
 
-print(f"Updated 14 files from {old_ver} -> {new_ver}")
+print(f"Updated {len(checks)} files from {old_ver} -> {new_ver}")
 PY
