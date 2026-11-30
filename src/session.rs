@@ -35,7 +35,7 @@ use std::net::{SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
-    Arc, Mutex,
+    Arc, Condvar, Mutex,
 };
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -1015,11 +1015,19 @@ pub struct ControlSessionInner {
     pub credentials_path: PathBuf,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RawFrameStatus {
+    Idle,
+    NotModified(u64),
+    Frame { version: u64, payload: Vec<u8> },
+}
+
 #[derive(Clone)]
 pub struct ControlSession {
     pub inner: Arc<Mutex<ControlSessionInner>>,
     pub stop_flag: Arc<AtomicBool>,
     pub generation: Arc<AtomicU64>,
+    pub frame_notify: Arc<(Mutex<u64>, Condvar)>,
 }
 
 impl Default for ControlSession {
@@ -1144,7 +1152,53 @@ impl ControlSession {
             inner: Arc::new(Mutex::new(inner)),
             stop_flag: Arc::new(AtomicBool::new(false)),
             generation: Arc::new(AtomicU64::new(0)),
+            frame_notify: Arc::new((Mutex::new(1), Condvar::new())),
         }
+    }
+
+    fn notify_frame_version(&self, version: u64) {
+        let (lock, cvar) = &*self.frame_notify;
+        let mut ver = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *ver = version;
+        cvar.notify_all();
+    }
+
+    pub fn wait_raw_frame_since(&self, after_version: u64, max_wait: Duration) -> RawFrameStatus {
+        let start_gen = self.generation.load(Ordering::SeqCst);
+        {
+            let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.frames_applied == 0 {
+                return RawFrameStatus::Idle;
+            }
+            if guard.screen.version != after_version {
+                let (version, payload) = guard.screen.encode_raw_rgba_since(after_version);
+                return RawFrameStatus::Frame { version, payload };
+            }
+            if max_wait.is_zero() || self.stop_flag.load(Ordering::SeqCst) {
+                return RawFrameStatus::NotModified(guard.screen.version);
+            }
+        }
+
+        let (lock, cvar) = &*self.frame_notify;
+        let ver = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let (_ver, _) = cvar
+            .wait_timeout_while(ver, max_wait, |v| {
+                *v == after_version
+                    && !self.stop_flag.load(Ordering::SeqCst)
+                    && self.generation.load(Ordering::SeqCst) == start_gen
+            })
+            .unwrap_or_else(|e| e.into_inner());
+        drop(_ver);
+
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.frames_applied == 0 {
+            return RawFrameStatus::Idle;
+        }
+        if guard.screen.version == after_version {
+            return RawFrameStatus::NotModified(guard.screen.version);
+        }
+        let (version, payload) = guard.screen.encode_raw_rgba_since(after_version);
+        RawFrameStatus::Frame { version, payload }
     }
 
     pub fn snapshot(&self) -> SessionState {
@@ -1221,20 +1275,28 @@ impl ControlSession {
 
     pub fn select_monitor(&self, monitor: Option<usize>) -> SessionState {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_ver = guard.screen.version;
         let sel = match monitor {
             None => MonitorSelection::All,
             Some(idx) => MonitorSelection::Index(idx),
         };
         guard.screen.set_monitor_selection(sel);
+        if guard.screen.version != prev_ver {
+            self.notify_frame_version(guard.screen.version);
+        }
         Self::sync_state_fields(&mut guard);
         guard.state.clone()
     }
 
     pub fn select_monitors(&self, indices: Option<&[usize]>) -> SessionState {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_ver = guard.screen.version;
         let total = guard.screen.layout.monitors.len();
         let sel = MonitorSelection::from_indices(indices, total);
         guard.screen.set_monitor_selection(sel);
+        if guard.screen.version != prev_ver {
+            self.notify_frame_version(guard.screen.version);
+        }
         Self::sync_state_fields(&mut guard);
         guard.state.clone()
     }
@@ -1581,6 +1643,7 @@ impl ControlSession {
                     guard.state.last_message = err;
                     self.stop_flag.store(true, Ordering::SeqCst);
                     Self::sync_state_fields(&mut guard);
+                    self.notify_frame_version(0);
                     return;
                 }
             }
@@ -1592,6 +1655,7 @@ impl ControlSession {
             guard.state.last_message = msg;
             self.stop_flag.store(true, Ordering::SeqCst);
             Self::sync_state_fields(&mut guard);
+            self.notify_frame_version(0);
             return;
         } else {
             payload
@@ -1609,6 +1673,7 @@ impl ControlSession {
                     guard.state.last_message = msg;
                     self.stop_flag.store(true, Ordering::SeqCst);
                     Self::sync_state_fields(&mut guard);
+                    self.notify_frame_version(0);
                     return;
                 }
                 if kind == 27 {
@@ -1619,6 +1684,7 @@ impl ControlSession {
                     guard.state.last_message = msg;
                     self.stop_flag.store(true, Ordering::SeqCst);
                     Self::sync_state_fields(&mut guard);
+                    self.notify_frame_version(0);
                     return;
                 }
 
@@ -1642,6 +1708,7 @@ impl ControlSession {
                                     guard.state.last_message = err;
                                     self.stop_flag.store(true, Ordering::SeqCst);
                                     Self::sync_state_fields(&mut guard);
+                                    self.notify_frame_version(0);
                                     return;
                                 }
                             }
@@ -1669,7 +1736,7 @@ impl ControlSession {
                         let decoder =
                             ZstdDictionaryDecoder::new(guard.dictionary.clone(), 64 * 1024 * 1024);
                         let mut new_screen = RGB555Screen::new((w, h), decoder, 1000, effective_bs);
-                        new_screen.version = prev_version.wrapping_add(1);
+                        new_screen.reset_version(prev_version.wrapping_add(1));
                         if let Some(layout) = DisplayLayout::parse_from_login(&fields) {
                             new_screen.layout = layout;
                         }
@@ -1686,6 +1753,7 @@ impl ControlSession {
                         guard.state.state = "connected".to_string();
                         guard.state.last_message = format!("Remote desktop size {}x{}", w, h);
                         Self::sync_state_fields(&mut guard);
+                        self.notify_frame_version(guard.screen.version);
                         drop(guard);
                         if should_seed_clip {
                             if let Some(sys_clip) = get_linux_system_clipboard() {
@@ -1722,6 +1790,7 @@ impl ControlSession {
                     if !guard.login_acknowledged {
                         return;
                     }
+                    let prev_ver = guard.screen.version;
                     match guard.screen.apply(&fields) {
                         Ok(applied) => {
                             guard.frames_applied += 1;
@@ -1730,6 +1799,9 @@ impl ControlSession {
                             guard.state.last_message =
                                 format!("Frame #{} ({} rects)", guard.frames_applied, applied);
                             Self::sync_state_fields(&mut guard);
+                            if guard.screen.version != prev_ver || guard.frames_applied == 1 {
+                                self.notify_frame_version(guard.screen.version);
+                            }
                             return;
                         }
                         Err(err) => {
@@ -2167,6 +2239,7 @@ impl ControlSession {
                 guard.state.error = Some(err.clone());
                 guard.state.last_message = err.clone();
                 Self::sync_state_fields(&mut guard);
+                self.notify_frame_version(0);
                 return Err(err);
             }
             guard.latest_png.clear();
@@ -2184,6 +2257,7 @@ impl ControlSession {
             guard.state.last_message =
                 format!("Connecting to partner {}...", guard.state.partner_id);
             Self::sync_state_fields(&mut guard);
+            self.notify_frame_version(0);
             (guard.registration_profile.clone(), p)
         };
 
@@ -2207,6 +2281,7 @@ impl ControlSession {
         guard.state.state = "disconnected".to_string();
         guard.state.last_message = "Disconnected".to_string();
         Self::sync_state_fields(&mut guard);
+        self.notify_frame_version(0);
     }
 
     fn is_active(&self, gen: u64) -> bool {
@@ -2374,6 +2449,7 @@ impl ControlSession {
             guard.state.route_mode = "lan".to_string();
             guard.state.remote_endpoint = format!("{}:{}", lan_ip, lan_port);
             Self::sync_state_fields(&mut guard);
+            self.notify_frame_version(guard.screen.version);
         }
         Ok((transport, route))
     }
@@ -2396,6 +2472,7 @@ impl ControlSession {
                             guard.state.error = Some(err.clone());
                             guard.state.last_message = err;
                             Self::sync_state_fields(&mut guard);
+                            self.notify_frame_version(0);
                         }
                         return;
                     }
@@ -2410,6 +2487,7 @@ impl ControlSession {
                             guard.state.error = Some(err.clone());
                             guard.state.last_message = err;
                             Self::sync_state_fields(&mut guard);
+                            self.notify_frame_version(0);
                         }
                         return;
                     }
@@ -2541,6 +2619,7 @@ impl ControlSession {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             guard.state.state = "disconnected".to_string();
             Self::sync_state_fields(&mut guard);
+            self.notify_frame_version(0);
         }
     }
 
@@ -2679,6 +2758,7 @@ impl ControlSession {
             guard.state.route_mode = "relay".to_string();
             guard.state.remote_endpoint = format!("{}:{}", route.public_ip, route.tcp_port);
             Self::sync_state_fields(&mut guard);
+            self.notify_frame_version(guard.screen.version);
         }
         Ok((reg, relay, route))
     }

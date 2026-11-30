@@ -4,6 +4,8 @@ import { SessionSnapshot } from '../../domain/models/session.model';
 import { parseSessionSnapshot } from '../parsers/session-snapshot.parser';
 
 const VIEWER_TOKEN = '__TOKEN__';
+const UDFR_MAGIC = 0x52464455;
+const UDFR_HEADER_BYTES = 36;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -13,6 +15,60 @@ export interface FrameFetchResult {
   readonly kind: 'not-modified' | 'frame';
   readonly version: number;
   readonly blob?: Blob;
+}
+
+export interface RawFramePayload {
+  readonly version: number;
+  readonly canvasWidth: number;
+  readonly canvasHeight: number;
+  readonly rectX: number;
+  readonly rectY: number;
+  readonly rectW: number;
+  readonly rectH: number;
+  readonly rgba: Uint8ClampedArray<ArrayBuffer>;
+}
+
+export type RawFrameFetchResult =
+  | { readonly kind: 'frame'; readonly frame: RawFramePayload }
+  | { readonly kind: 'not-modified'; readonly version: number }
+  | { readonly kind: 'idle' }
+  | { readonly kind: 'unsupported' };
+
+function parseRawFramePayload(buf: ArrayBuffer): RawFramePayload | null {
+  if (buf.byteLength < UDFR_HEADER_BYTES) {
+    return null;
+  }
+  const view = new DataView(buf);
+  if (view.getUint32(0, true) !== UDFR_MAGIC) {
+    return null;
+  }
+  const version = Number(view.getBigUint64(4, true));
+  const canvasWidth = view.getUint32(12, true);
+  const canvasHeight = view.getUint32(16, true);
+  const rectX = view.getUint32(20, true);
+  const rectY = view.getUint32(24, true);
+  const rectW = view.getUint32(28, true);
+  const rectH = view.getUint32(32, true);
+  if (
+    canvasWidth === 0 ||
+    canvasHeight === 0 ||
+    rectX + rectW > canvasWidth ||
+    rectY + rectH > canvasHeight ||
+    UDFR_HEADER_BYTES + rectW * rectH * 4 !== buf.byteLength
+  ) {
+    return null;
+  }
+  const rgba = new Uint8ClampedArray(buf, UDFR_HEADER_BYTES, rectW * rectH * 4);
+  return {
+    version,
+    canvasWidth,
+    canvasHeight,
+    rectX,
+    rectY,
+    rectW,
+    rectH,
+    rgba,
+  };
 }
 
 @Injectable({ providedIn: 'root' })
@@ -98,5 +154,42 @@ export class PortalHttpAdapter {
       return { kind: 'frame', version: headerVer, blob };
     }
     return null;
+  }
+
+  async fetchRawFrame(
+    lastFrameVersion: number,
+    waitMs: number,
+  ): Promise<RawFrameFetchResult | null> {
+    try {
+      const response = await fetch(`/frame.raw?v=${lastFrameVersion}&wait=${waitMs}`, {
+        cache: 'no-store',
+        headers: {
+          'X-Viewer-Token': VIEWER_TOKEN,
+        },
+        signal: AbortSignal.timeout(3000),
+      });
+      if (response.status === 404) {
+        return { kind: 'unsupported' };
+      }
+      if (response.status === 204) {
+        return { kind: 'idle' };
+      }
+      if (response.status === 304) {
+        const rawVer = response.headers.get('X-Frame-Version');
+        const parsed = rawVer ? Number(rawVer) : NaN;
+        return {
+          kind: 'not-modified',
+          version: Number.isFinite(parsed) ? parsed : lastFrameVersion,
+        };
+      }
+      if (response.status === 200) {
+        const buf = await response.arrayBuffer();
+        const frame = parseRawFramePayload(buf);
+        return frame ? { kind: 'frame', frame } : null;
+      }
+      return null;
+    } catch {
+      return null;
+    }
   }
 }

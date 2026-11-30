@@ -51,6 +51,10 @@ export class UltraDeskSessionFacade {
   private lastFrameVersion = 0;
   private lastRenderedQuality = 0;
   private frameToggle = false;
+  private rawStreamSupported = true;
+  private lastPaintAt = 0;
+  private hasPaintedRemoteFrame = false;
+  private frameWakeResolve: (() => void) | null = null;
   private lastCursorHash: number | string | null = null;
 
   private canvasEl: HTMLCanvasElement | null = null;
@@ -117,12 +121,12 @@ export class UltraDeskSessionFacade {
       void this.refreshStatus();
     }, 120);
     void this.refresh();
-    this.startFrameRafLoop();
+    this.startFrameStreamLoop();
   }
 
   registerCanvas(canvas: HTMLCanvasElement): void {
     this.canvasEl = canvas;
-    this.canvasCtx = canvas.getContext('2d');
+    this.canvasCtx = canvas.getContext('2d', { alpha: false }) ?? canvas.getContext('2d');
     this.drawIdleCanvas();
   }
 
@@ -306,6 +310,7 @@ export class UltraDeskSessionFacade {
     try {
       await this.http.postJson('/connect', { id, pass, remember }, this.store.t('err_failed'));
       this.setOverlay('none');
+      this.notifyFrameLoop();
     } catch (e: unknown) {
       this.store.initiatingConnect.set(false);
       this.showNotice(e, 'error');
@@ -314,6 +319,8 @@ export class UltraDeskSessionFacade {
 
   disconnectRemote(): void {
     this.releaseAllInputs();
+    this.lastFrameVersion = 0;
+    this.hasPaintedRemoteFrame = false;
     void this.inputChain
       .then(() => this.http.postJson('/disconnect', {}, this.store.t('err_failed')))
       .catch(() => undefined);
@@ -408,7 +415,11 @@ export class UltraDeskSessionFacade {
 
   selectRemoteMonitors(indices: readonly number[] | null): void {
     const payload = Array.isArray(indices) ? { indices } : { index: null, indices: null };
-    void this.http.postJson('/monitor', payload, this.store.t('err_failed')).catch(() => undefined);
+    void this.http
+      .postJson('/monitor', payload, this.store.t('err_failed'))
+      .then(() => this.notifyFrameLoop())
+      .catch(() => undefined);
+    this.notifyFrameLoop();
   }
 
   selectHostMonitors(indices: readonly number[] | null): void {
@@ -735,6 +746,8 @@ export class UltraDeskSessionFacade {
     if (snap && snap.frames > 0) {
       return;
     }
+    this.lastFrameVersion = 0;
+    this.hasPaintedRemoteFrame = false;
     const screen = this.canvasEl;
     const ctx = this.canvasCtx;
     if (!screen || !ctx) {
@@ -863,6 +876,9 @@ export class UltraDeskSessionFacade {
       this.store.statusLost.set(false);
       this.store.initiatingConnect.set(false);
       this.store.snapshot.set(s);
+      if (s.frames > 0 || s.state === 'connected') {
+        this.notifyFrameLoop();
+      }
 
       if (!this.serverPrefsApplied) {
         this.serverPrefsApplied = true;
@@ -1047,23 +1063,132 @@ export class UltraDeskSessionFacade {
 
   private async refresh(): Promise<void> {
     await this.refreshStatus();
-    await this.fetchAndRenderFrame();
+    this.notifyFrameLoop();
   }
 
-  private startFrameRafLoop(): void {
-    const loop = (): void => {
-      void this.fetchAndRenderFrame().finally(() => {
+  private notifyFrameLoop(): void {
+    const resolve = this.frameWakeResolve;
+    if (resolve) {
+      this.frameWakeResolve = null;
+      resolve();
+    }
+  }
+
+  private waitForFrameWake(timeoutMs: number): Promise<void> {
+    return new Promise((resolve) => {
+      let settled = false;
+      const done = (): void => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        clearTimeout(timer);
+        if (this.frameWakeResolve === done) {
+          this.frameWakeResolve = null;
+        }
+        resolve();
+      };
+      const timer = setTimeout(done, timeoutMs);
+      this.frameWakeResolve = done;
+    });
+  }
+
+  private waitNextAnimationFrame(): Promise<void> {
+    return new Promise((resolve) => {
+      if (typeof requestAnimationFrame === 'function') {
         try {
-          requestAnimationFrame(loop);
+          requestAnimationFrame(() => resolve());
+          return;
         } catch {
           void 0;
         }
-      });
-    };
-    try {
-      requestAnimationFrame(loop);
-    } catch {
-      void 0;
+      }
+      setTimeout(resolve, 16);
+    });
+  }
+
+  private startFrameStreamLoop(): void {
+    void this.runFrameStreamLoop();
+  }
+
+  private async runFrameStreamLoop(): Promise<void> {
+    for (;;) {
+      try {
+        if (!this.rawStreamSupported) {
+          await this.fetchAndRenderFrame();
+          await this.waitNextAnimationFrame();
+          continue;
+        }
+        if (!this.canvasEl || !this.canvasCtx) {
+          await this.waitForFrameWake(50);
+          continue;
+        }
+        const snap = this.store.snapshot();
+        if (!snap || (snap.state !== 'connected' && !snap.frames)) {
+          this.lastFrameVersion = 0;
+          this.hasPaintedRemoteFrame = false;
+          await this.waitForFrameWake(120);
+          continue;
+        }
+
+        const res = await this.http.fetchRawFrame(this.lastFrameVersion, 250);
+        if (!res) {
+          await this.waitForFrameWake(120);
+          continue;
+        }
+        if (res.kind === 'unsupported') {
+          this.rawStreamSupported = false;
+          continue;
+        }
+        if (res.kind === 'idle') {
+          this.lastFrameVersion = 0;
+          this.hasPaintedRemoteFrame = false;
+          await this.waitForFrameWake(120);
+          continue;
+        }
+        if (res.kind === 'not-modified') {
+          this.lastFrameVersion = res.version;
+          continue;
+        }
+
+        const { frame } = res;
+        if (this.lastPaintAt > 0 && performance.now() - this.lastPaintAt < 12) {
+          await this.waitNextAnimationFrame();
+        }
+
+        const screen = this.canvasEl;
+        const ctx = this.canvasCtx;
+        if (!screen || !ctx) {
+          continue;
+        }
+
+        const resized =
+          screen.width !== frame.canvasWidth ||
+          screen.height !== frame.canvasHeight ||
+          !this.hasPaintedRemoteFrame;
+        if (screen.width !== frame.canvasWidth || screen.height !== frame.canvasHeight) {
+          screen.width = frame.canvasWidth;
+          screen.height = frame.canvasHeight;
+        }
+        const isFullFrame =
+          frame.rectX === 0 &&
+          frame.rectY === 0 &&
+          frame.rectW === frame.canvasWidth &&
+          frame.rectH === frame.canvasHeight;
+        if (frame.rectW > 0 && frame.rectH > 0) {
+          const imgData = new ImageData(frame.rgba, frame.rectW, frame.rectH);
+          ctx.putImageData(imgData, frame.rectX, frame.rectY);
+        }
+        this.lastPaintAt = performance.now();
+        if (resized && !isFullFrame) {
+          this.lastFrameVersion = 0;
+        } else {
+          this.lastFrameVersion = frame.version;
+          this.hasPaintedRemoteFrame = true;
+        }
+      } catch {
+        await this.waitForFrameWake(120);
+      }
     }
   }
 

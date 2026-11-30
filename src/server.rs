@@ -1010,6 +1010,52 @@ pub(crate) fn handle_http_client_with_options(
                     )
                 }
             }
+            ("GET", "/frame.raw") => {
+                let after_v = query
+                    .get("v")
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .unwrap_or(0);
+                let wait_ms = query
+                    .get("wait")
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .unwrap_or(0)
+                    .min(500);
+                match session.wait_raw_frame_since(after_v, Duration::from_millis(wait_ms)) {
+                    crate::session::RawFrameStatus::Idle => {
+                        let v_str = session.frame_version().to_string();
+                        write_http_response(
+                            &mut stream,
+                            204,
+                            "application/octet-stream",
+                            &[("X-Frame-Version", &v_str)],
+                            &[],
+                            keep_alive,
+                        )
+                    }
+                    crate::session::RawFrameStatus::NotModified(ver) => {
+                        let v_str = ver.to_string();
+                        write_http_response(
+                            &mut stream,
+                            304,
+                            "application/octet-stream",
+                            &[("X-Frame-Version", &v_str)],
+                            &[],
+                            keep_alive,
+                        )
+                    }
+                    crate::session::RawFrameStatus::Frame { version, payload } => {
+                        let v_str = version.to_string();
+                        write_http_response(
+                            &mut stream,
+                            200,
+                            "application/octet-stream",
+                            &[("X-Frame-Version", &v_str)],
+                            &payload,
+                            keep_alive,
+                        )
+                    }
+                }
+            }
             ("GET", "/audio.wav" | "/audio/stream.wav") => {
                 let after_seq = query
                     .get("after")
@@ -1803,6 +1849,145 @@ mod tests {
         let mut r4 = String::new();
         s4.read_to_string(&mut r4).unwrap();
         assert!(r4.starts_with("HTTP/1.1 415 Unsupported Media Type"));
+
+        shutdown.store(true, Ordering::SeqCst);
+        let _ = handle.join();
+    }
+
+    fn raw_http_get(port: u16, path: &str, token: Option<&str>) -> (String, String, Vec<u8>) {
+        let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let auth_hdr = match token {
+            Some(t) => format!("X-Viewer-Token: {}\r\n", t),
+            None => String::new(),
+        };
+        let req = format!(
+            "GET {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n{}Connection: close\r\n\r\n",
+            path, port, auth_hdr
+        );
+        s.write_all(req.as_bytes()).unwrap();
+        let mut buf = Vec::new();
+        s.read_to_end(&mut buf).unwrap();
+        let sep = buf.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let head = String::from_utf8_lossy(&buf[..sep]).to_string();
+        let status_line = head.lines().next().unwrap_or_default().to_string();
+        (status_line, head, buf[sep + 4..].to_vec())
+    }
+
+    fn make_rgb555_packet(x: u16, y: u16, w: u16, h: u16, color: (u8, u8, u8)) -> Vec<u8> {
+        let px = crate::screen::rgb888_to_rgb555(color.0, color.1, color.2).to_le_bytes();
+        let mut raw = Vec::with_capacity((w as usize) * (h as usize) * 2);
+        for _ in 0..(w as usize) * (h as usize) {
+            raw.extend_from_slice(&px);
+        }
+        let compressed = crate::screen::compress_rgb555_with_dict(&raw, 1).unwrap();
+        let mut rect = Vec::with_capacity(8);
+        rect.extend_from_slice(&x.to_le_bytes());
+        rect.extend_from_slice(&y.to_le_bytes());
+        rect.extend_from_slice(&w.to_le_bytes());
+        rect.extend_from_slice(&h.to_le_bytes());
+        crate::protocol::encode_byte_array_fields(&[
+            &[1u8][..],
+            &rect[..],
+            &compressed[..],
+            &[][..],
+            &[][..],
+            &[][..],
+            &[][..],
+            &[][..],
+            &[][..],
+            &[][..],
+            &[][..],
+        ])
+        .unwrap()
+    }
+
+    #[test]
+    fn test_frame_raw_auth_idle_incremental_timeout_and_wakeup() {
+        let session = ControlSession::new();
+        let (portal, listener) = PortalServer::bind("127.0.0.1", 0, session.clone(), None).unwrap();
+        let port = portal.port;
+        let token = portal.viewer_token.clone();
+        let shutdown = portal.shutdown.clone();
+        let handle = portal.spawn(listener);
+
+        let (st_unauth, _, _) = raw_http_get(port, "/frame.raw", None);
+        assert!(st_unauth.starts_with("HTTP/1.1 401 Unauthorized"));
+
+        let t0 = std::time::Instant::now();
+        let (st_idle, hdr_idle, body_idle) = raw_http_get(port, "/frame.raw?v=0&wait=500", Some(&token));
+        assert!(st_idle.starts_with("HTTP/1.1 204 No Content"));
+        assert!(hdr_idle.contains("X-Frame-Version: 1"));
+        assert!(body_idle.is_empty());
+        assert!(t0.elapsed() < Duration::from_millis(150));
+
+        let init_pkt = crate::protocol::encode_byte_array_fields(&[
+            &[0u8][..],
+            &64i32.to_le_bytes()[..],
+            &48i32.to_le_bytes()[..],
+            &[][..],
+        ])
+        .unwrap();
+        session.handle_session_payload(&init_pkt);
+        session.handle_session_payload(&make_rgb555_packet(0, 0, 64, 48, (255, 0, 0)));
+
+        let (st_full, hdr_full, body_full) = raw_http_get(port, "/frame.raw?v=0", Some(&token));
+        assert!(st_full.starts_with("HTTP/1.1 200 OK"));
+        assert!(hdr_full.contains("Content-Type: application/octet-stream"));
+        assert_eq!(&body_full[0..4], b"UDFR");
+        let ver1 = u64::from_le_bytes(body_full[4..12].try_into().unwrap());
+        assert!(hdr_full.contains(&format!("X-Frame-Version: {}", ver1)));
+        assert_eq!(u32::from_le_bytes(body_full[12..16].try_into().unwrap()), 64);
+        assert_eq!(u32::from_le_bytes(body_full[16..20].try_into().unwrap()), 48);
+        assert_eq!(u32::from_le_bytes(body_full[28..32].try_into().unwrap()), 64);
+        assert_eq!(u32::from_le_bytes(body_full[32..36].try_into().unwrap()), 48);
+        assert_eq!(body_full.len(), 36 + 64 * 48 * 4);
+        assert_eq!(&body_full[36..40], &[255, 0, 0, 255]);
+
+        let (st_304, hdr_304, body_304) =
+            raw_http_get(port, &format!("/frame.raw?v={}&wait=50", ver1), Some(&token));
+        assert!(st_304.starts_with("HTTP/1.1 304 Not Modified"));
+        assert!(hdr_304.contains(&format!("X-Frame-Version: {}", ver1)));
+        assert!(body_304.is_empty());
+
+        let bg_session = session.clone();
+        let bg_thread = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(15));
+            bg_session.handle_session_payload(&make_rgb555_packet(8, 10, 12, 6, (0, 255, 0)));
+        });
+
+        let wait_start = std::time::Instant::now();
+        let (st_wake, _, body_wake) =
+            raw_http_get(port, &format!("/frame.raw?v={}&wait=500", ver1), Some(&token));
+        let wake_elapsed = wait_start.elapsed();
+        bg_thread.join().unwrap();
+
+        assert!(st_wake.starts_with("HTTP/1.1 200 OK"));
+        assert!(
+            wake_elapsed < Duration::from_millis(200),
+            "long-poll wakeup took {:?}, expected <200ms",
+            wake_elapsed
+        );
+        assert_eq!(&body_wake[0..4], b"UDFR");
+        let ver2 = u64::from_le_bytes(body_wake[4..12].try_into().unwrap());
+        assert_eq!(ver2, ver1 + 1);
+        assert_eq!(u32::from_le_bytes(body_wake[20..24].try_into().unwrap()), 8);
+        assert_eq!(u32::from_le_bytes(body_wake[24..28].try_into().unwrap()), 10);
+        assert_eq!(u32::from_le_bytes(body_wake[28..32].try_into().unwrap()), 12);
+        assert_eq!(u32::from_le_bytes(body_wake[32..36].try_into().unwrap()), 6);
+        assert_eq!(body_wake.len(), 36 + 12 * 6 * 4);
+        assert_eq!(&body_wake[36..40], &[0, 255, 0, 255]);
+
+        let disc_session = session.clone();
+        let disc_thread = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(15));
+            disc_session.disconnect();
+        });
+        let disc_start = std::time::Instant::now();
+        let status = session.wait_raw_frame_since(ver2, Duration::from_millis(500));
+        let disc_elapsed = disc_start.elapsed();
+        disc_thread.join().unwrap();
+        assert_eq!(status, crate::session::RawFrameStatus::NotModified(ver2));
+        assert!(disc_elapsed < Duration::from_millis(150));
 
         shutdown.store(true, Ordering::SeqCst);
         let _ = handle.join();

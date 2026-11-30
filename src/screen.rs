@@ -3,6 +3,7 @@ use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::PngEncoder;
 use image::{ExtendedColorType, ImageDecoder, ImageEncoder, ImageFormat};
 use std::borrow::Cow;
+use std::collections::VecDeque;
 use std::sync::OnceLock;
 
 pub const RGB555_DICT_BYTES: &[u8] = include_bytes!("../8bit.dat");
@@ -15,6 +16,7 @@ pub const MAX_DISPLAY_PIXELS: u64 = 32 * 1024 * 1024;
 pub const MAX_JPEG_ATLAS_DIM: u32 = u16::MAX as u32;
 pub const MAX_CACHED_TILE_DIM: i32 = 512;
 pub const MAX_TILE_CACHE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_DIRTY_HISTORY: usize = 16;
 
 static RGB555_LUT_STORAGE: OnceLock<[u32; 32768]> = OnceLock::new();
 static RGB555_STATIC_DICT: OnceLock<zstd::dict::DecoderDictionary<'static>> = OnceLock::new();
@@ -636,11 +638,120 @@ impl RgbBuffer {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DirtyRect {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl DirtyRect {
+    pub const EMPTY: Self = Self {
+        x: 0,
+        y: 0,
+        width: 0,
+        height: 0,
+    };
+
+    #[inline]
+    pub fn is_empty(self) -> bool {
+        self.width == 0 || self.height == 0
+    }
+
+    #[inline]
+    pub fn area(self) -> u64 {
+        (self.width as u64) * (self.height as u64)
+    }
+
+    pub fn union(self, other: Self) -> Self {
+        if self.is_empty() {
+            return other;
+        }
+        if other.is_empty() {
+            return self;
+        }
+        let x0 = self.x.min(other.x);
+        let y0 = self.y.min(other.y);
+        let x1 = self
+            .x
+            .saturating_add(self.width)
+            .max(other.x.saturating_add(other.width));
+        let y1 = self
+            .y
+            .saturating_add(self.height)
+            .max(other.y.saturating_add(other.height));
+        Self {
+            x: x0,
+            y: y0,
+            width: x1.saturating_sub(x0),
+            height: y1.saturating_sub(y0),
+        }
+    }
+
+    pub fn intersect(self, other: Self) -> Option<Self> {
+        if self.is_empty() || other.is_empty() {
+            return None;
+        }
+        let x0 = self.x.max(other.x);
+        let y0 = self.y.max(other.y);
+        let x1 = self
+            .x
+            .saturating_add(self.width)
+            .min(other.x.saturating_add(other.width));
+        let y1 = self
+            .y
+            .saturating_add(self.height)
+            .min(other.y.saturating_add(other.height));
+        if x1 > x0 && y1 > y0 {
+            Some(Self {
+                x: x0,
+                y: y0,
+                width: x1 - x0,
+                height: y1 - y0,
+            })
+        } else {
+            None
+        }
+    }
+
+    pub fn clamp_to(self, max_width: u32, max_height: u32) -> Option<Self> {
+        self.intersect(Self {
+            x: 0,
+            y: 0,
+            width: max_width,
+            height: max_height,
+        })
+    }
+}
+
+fn merge_dirty(acc: &mut Option<DirtyRect>, rect: Option<DirtyRect>) {
+    if let Some(r) = rect {
+        if !r.is_empty() {
+            *acc = Some(match *acc {
+                Some(prev) => prev.union(r),
+                None => r,
+            });
+        }
+    }
+}
+
 pub fn apply_rgb555_update<F>(
     canvas: &mut RgbBuffer,
     fields: &[Vec<u8>],
     decompress_fn: F,
 ) -> Result<usize, String>
+where
+    F: Fn(&[u8], usize) -> Result<Vec<u8>, String>,
+{
+    apply_rgb555_update_with_dirty(canvas, fields, decompress_fn).map(|(count, _)| count)
+}
+
+fn apply_rgb555_update_with_dirty<F>(
+    canvas: &mut RgbBuffer,
+    fields: &[Vec<u8>],
+    decompress_fn: F,
+) -> Result<(usize, Option<DirtyRect>), String>
 where
     F: Fn(&[u8], usize) -> Result<Vec<u8>, String>,
 {
@@ -703,15 +814,26 @@ where
     }
 
     let raw = decompress_fn(&fields[2], total_bytes)?;
+    let mut dirty = None;
     let mut offset = 0usize;
     for &(x, y, width, height) in &rectangles {
         let tile_bytes = (width as usize) * (height as usize) * 2;
         if offset + tile_bytes <= raw.len() {
             canvas.blit_rgb555_rect(x, y, width, height, &raw[offset..offset + tile_bytes]);
+            merge_dirty(
+                &mut dirty,
+                DirtyRect {
+                    x,
+                    y,
+                    width,
+                    height,
+                }
+                .clamp_to(canvas.width, canvas.height),
+            );
         }
         offset += tile_bytes;
     }
-    Ok(rectangles.len())
+    Ok((rectangles.len(), dirty))
 }
 
 pub fn desktop_size_from_login(fields: &[Vec<u8>]) -> Result<(u32, u32), String> {
@@ -745,6 +867,7 @@ pub struct RGB555Screen {
     pub version: u64,
     pub layout: DisplayLayout,
     pub monitor_selection: MonitorSelection,
+    pub dirty_history: VecDeque<(u64, Option<DirtyRect>)>,
     pub(crate) cached_jpeg: Option<(u64, u8, Vec<u8>)>,
     pub(crate) cached_bmp: Option<(u64, Vec<u8>)>,
     pub(crate) cached_png: Option<(u64, Vec<u8>)>,
@@ -785,6 +908,7 @@ impl RGB555Screen {
             version: 1,
             layout,
             monitor_selection: MonitorSelection::All,
+            dirty_history: VecDeque::from([(1, None)]),
             cached_jpeg: None,
             cached_bmp: None,
             cached_png: None,
@@ -795,11 +919,195 @@ impl RGB555Screen {
         self.cache_bytes
     }
 
+    pub fn reset_version(&mut self, version: u64) {
+        self.version = version;
+        self.dirty_history.clear();
+        self.push_dirty_history(None);
+    }
+
+    fn push_dirty_history(&mut self, dirty: Option<DirtyRect>) {
+        if self.dirty_history.len() >= MAX_DIRTY_HISTORY {
+            self.dirty_history.pop_front();
+        }
+        self.dirty_history.push_back((self.version, dirty));
+    }
+
+    fn dirty_rect_since(&self, after_version: u64) -> Option<DirtyRect> {
+        if after_version == 0 || after_version >= self.version {
+            return None;
+        }
+        let needed = self.version - after_version;
+        if needed > self.dirty_history.len() as u64 {
+            return None;
+        }
+        let mut union_rect: Option<DirtyRect> = None;
+        let mut expected = after_version + 1;
+        for &(ver, rect_opt) in &self.dirty_history {
+            if ver < expected {
+                continue;
+            }
+            if ver != expected {
+                return None;
+            }
+            let rect = rect_opt?;
+            union_rect = Some(match union_rect {
+                Some(acc) => acc.union(rect),
+                None => rect,
+            });
+            if expected == self.version {
+                return union_rect;
+            }
+            expected += 1;
+        }
+        None
+    }
+
     pub fn set_monitor_selection(&mut self, selection: MonitorSelection) {
         if self.monitor_selection != selection {
             self.monitor_selection = selection;
             self.version = self.version.wrapping_add(1);
+            self.dirty_history.clear();
+            self.push_dirty_history(None);
         }
+    }
+
+    fn active_view_region(&self) -> (u32, u32, Option<(u32, u32)>) {
+        let indices = self.layout.selected_indices(&self.monitor_selection);
+        if indices.is_empty() || indices.len() >= self.layout.monitors.len() {
+            return (self.canvas.width, self.canvas.height, Some((0, 0)));
+        }
+        if indices.len() == 1 {
+            if let Some(m) = self.layout.monitors.get(indices[0]) {
+                let crop_x = ((m.left as i64 - self.layout.virtual_left as i64).max(0)) as u32;
+                let crop_y = ((m.top as i64 - self.layout.virtual_top as i64).max(0)) as u32;
+                let crop_w = m.width().min(self.canvas.width.saturating_sub(crop_x));
+                let crop_h = m.height().min(self.canvas.height.saturating_sub(crop_y));
+                if crop_w > 0 && crop_h > 0 {
+                    return (crop_w, crop_h, Some((crop_x, crop_y)));
+                }
+            }
+            return (self.canvas.width, self.canvas.height, Some((0, 0)));
+        }
+        let bounds = self.layout.active_bounds(&self.monitor_selection);
+        let bw = bounds.width().min(self.canvas.width);
+        let bh = bounds.height().min(self.canvas.height);
+        if bw == 0 || bh == 0 {
+            return (self.canvas.width, self.canvas.height, Some((0, 0)));
+        }
+        let Some(px_count) = (bw as usize).checked_mul(bh as usize) else {
+            return (self.canvas.width, self.canvas.height, Some((0, 0)));
+        };
+        if px_count.checked_mul(4).is_none() {
+            return (self.canvas.width, self.canvas.height, Some((0, 0)));
+        }
+        (bw, bh, None)
+    }
+
+    pub fn encode_raw_rgba_since(&self, after_version: u64) -> (u64, Vec<u8>) {
+        let (view_w, view_h, canvas_origin) = self.active_view_region();
+        let view_area = (view_w as u64) * (view_h as u64);
+
+        let (rect, src_buf_owned): (DirtyRect, Option<Cow<'_, RgbBuffer>>) = match canvas_origin {
+            Some((origin_x, origin_y)) => {
+                let incremental = self.dirty_rect_since(after_version).and_then(|canvas_dirty| {
+                    let view_dirty = if canvas_dirty.is_empty() {
+                        DirtyRect::EMPTY
+                    } else {
+                        let crop_rect = DirtyRect {
+                            x: origin_x,
+                            y: origin_y,
+                            width: view_w,
+                            height: view_h,
+                        };
+                        match canvas_dirty.intersect(crop_rect) {
+                            Some(clipped) => DirtyRect {
+                                x: clipped.x - origin_x,
+                                y: clipped.y - origin_y,
+                                width: clipped.width,
+                                height: clipped.height,
+                            },
+                            None => DirtyRect::EMPTY,
+                        }
+                    };
+                    if view_area > 0
+                        && view_dirty.area().saturating_mul(100) < view_area.saturating_mul(70)
+                    {
+                        Some(view_dirty)
+                    } else {
+                        None
+                    }
+                });
+                let rect = incremental.unwrap_or(DirtyRect {
+                    x: 0,
+                    y: 0,
+                    width: view_w,
+                    height: view_h,
+                });
+                (rect, None)
+            }
+            None => {
+                let view = self.active_view_buffer();
+                let rect = DirtyRect {
+                    x: 0,
+                    y: 0,
+                    width: view.width,
+                    height: view.height,
+                };
+                (rect, Some(view))
+            }
+        };
+
+        let (src_buf, src_x, src_y) = match src_buf_owned.as_deref() {
+            Some(view_buf) => (view_buf, rect.x, rect.y),
+            None => {
+                let (origin_x, origin_y) = canvas_origin.unwrap_or((0, 0));
+                (&self.canvas, origin_x + rect.x, origin_y + rect.y)
+            }
+        };
+
+        let pixel_bytes = (rect.width as usize)
+            .checked_mul(rect.height as usize)
+            .and_then(|n| n.checked_mul(4))
+            .unwrap_or(0);
+        let mut out = Vec::with_capacity(36 + pixel_bytes);
+        out.extend_from_slice(b"UDFR");
+        out.extend_from_slice(&self.version.to_le_bytes());
+        out.extend_from_slice(&view_w.to_le_bytes());
+        out.extend_from_slice(&view_h.to_le_bytes());
+        out.extend_from_slice(&rect.x.to_le_bytes());
+        out.extend_from_slice(&rect.y.to_le_bytes());
+        out.extend_from_slice(&rect.width.to_le_bytes());
+        out.extend_from_slice(&rect.height.to_le_bytes());
+
+        if pixel_bytes > 0 {
+            let stride = src_buf.width as usize;
+            let row_pixels = rect.width as usize;
+            let src_row_bytes = row_pixels * 3;
+            let dst_row_bytes = row_pixels * 4;
+            out.resize(36 + pixel_bytes, 0);
+            let dst_pixels = &mut out[36..];
+            for row in 0..rect.height as usize {
+                let s_start = ((src_y as usize + row) * stride + src_x as usize) * 3;
+                let s_end = s_start + src_row_bytes;
+                if s_end > src_buf.pixels.len() {
+                    break;
+                }
+                let d_start = row * dst_row_bytes;
+                for (dst, src) in dst_pixels[d_start..d_start + dst_row_bytes]
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .zip(src_buf.pixels[s_start..s_end].as_chunks::<3>().0)
+                {
+                    dst[0] = src[0];
+                    dst[1] = src[1];
+                    dst[2] = src[2];
+                    dst[3] = 255;
+                }
+            }
+        }
+
+        (self.version, out)
     }
 
     pub fn active_view_buffer(&self) -> Cow<'_, RgbBuffer> {
@@ -1001,6 +1309,7 @@ impl RGB555Screen {
         }
 
         let mut count = 0usize;
+        let mut frame_dirty: Option<DirtyRect> = None;
 
         if !fields[6].is_empty() {
             let delta = i16::from_le_bytes([fields[6][0], fields[6][1]]) as i32;
@@ -1026,6 +1335,16 @@ impl RGB555Screen {
                     (rh as u32).min(cropped.height.saturating_sub((ry - shifted_y) as u32)),
                 );
                 self.canvas.paste(&sub, rx as u32, ry as u32);
+                merge_dirty(
+                    &mut frame_dirty,
+                    DirtyRect {
+                        x: rx as u32,
+                        y: ry as u32,
+                        width: sub.width,
+                        height: sub.height,
+                    }
+                    .clamp_to(self.canvas.width, self.canvas.height),
+                );
                 count += 1;
             }
         }
@@ -1041,6 +1360,7 @@ impl RGB555Screen {
                     clip_rects.push((rx, ry, rw, rh));
                 }
                 let mut temp_canvas = self.canvas.clone();
+                let mut any_intersected = false;
                 for chunk in fields[9].as_chunks::<8>().0 {
                     let x = i16::from_le_bytes([chunk[0], chunk[1]]) as i32;
                     let y = i16::from_le_bytes([chunk[2], chunk[3]]) as i32;
@@ -1056,9 +1376,20 @@ impl RGB555Screen {
                     });
                     if intersects_clip {
                         temp_canvas.paste(&tile, x as u32, y as u32);
+                        any_intersected = true;
                     } else {
                         self.canvas.paste(&tile, x as u32, y as u32);
                         temp_canvas.paste(&tile, x as u32, y as u32);
+                        merge_dirty(
+                            &mut frame_dirty,
+                            DirtyRect {
+                                x: x as u32,
+                                y: y as u32,
+                                width: tile.width,
+                                height: tile.height,
+                            }
+                            .clamp_to(self.canvas.width, self.canvas.height),
+                        );
                     }
                     self.cache.push((key, tile));
                     count += 1;
@@ -1069,6 +1400,18 @@ impl RGB555Screen {
                     if cw > 0 && ch > 0 {
                         let sub = temp_canvas.crop(rx as u32, ry as u32, cw, ch);
                         self.canvas.paste(&sub, rx as u32, ry as u32);
+                        if any_intersected {
+                            merge_dirty(
+                                &mut frame_dirty,
+                                DirtyRect {
+                                    x: rx as u32,
+                                    y: ry as u32,
+                                    width: cw,
+                                    height: ch,
+                                }
+                                .clamp_to(self.canvas.width, self.canvas.height),
+                            );
+                        }
                     }
                 }
             } else {
@@ -1081,6 +1424,16 @@ impl RGB555Screen {
                     };
                     let (_, tile) = self.cache.remove(pos);
                     self.canvas.paste(&tile, x as u32, y as u32);
+                    merge_dirty(
+                        &mut frame_dirty,
+                        DirtyRect {
+                            x: x as u32,
+                            y: y as u32,
+                            width: tile.width,
+                            height: tile.height,
+                        }
+                        .clamp_to(self.canvas.width, self.canvas.height),
+                    );
                     self.cache.push((key, tile));
                     count += 1;
                 }
@@ -1168,6 +1521,16 @@ impl RGB555Screen {
                 }
                 let tile = flipped.crop(sx as u32, sy as u32, cw, ch);
                 self.canvas.paste(&tile, x as u32, y as u32);
+                merge_dirty(
+                    &mut frame_dirty,
+                    DirtyRect {
+                        x: x as u32,
+                        y: y as u32,
+                        width: cw,
+                        height: ch,
+                    }
+                    .clamp_to(self.canvas.width, self.canvas.height),
+                );
                 count += 1;
             }
         }
@@ -1175,9 +1538,12 @@ impl RGB555Screen {
         if !fields[1].is_empty() && !fields[2].is_empty() {
             let mut pixel_fields = fields[..5].to_vec();
             pixel_fields.extend(vec![Vec::new(); 6]);
-            count += apply_rgb555_update(&mut self.canvas, &pixel_fields, |payload, size| {
-                self.decoder.decompress(payload, size)
-            })?;
+            let (applied, rgb_dirty) =
+                apply_rgb555_update_with_dirty(&mut self.canvas, &pixel_fields, |payload, size| {
+                    self.decoder.decompress(payload, size)
+                })?;
+            count += applied;
+            merge_dirty(&mut frame_dirty, rgb_dirty);
         }
 
         for chunk in fields[10].as_chunks::<12>().0 {
@@ -1240,6 +1606,7 @@ impl RGB555Screen {
             self.cached_jpeg = None;
             self.cached_bmp = None;
             self.cached_png = None;
+            self.push_dirty_history(Some(frame_dirty.unwrap_or(DirtyRect::EMPTY)));
         }
         Ok(count)
     }
@@ -1698,5 +2065,242 @@ mod tests {
             screen.apply(&oversized_fields).unwrap_err(),
             "JPEG atlas outside allocation policy"
         );
+    }
+
+    fn make_rgb555_update_fields(
+        x: u16,
+        y: u16,
+        w: u16,
+        h: u16,
+        color: (u8, u8, u8),
+    ) -> Vec<Vec<u8>> {
+        let px = rgb888_to_rgb555(color.0, color.1, color.2).to_le_bytes();
+        let mut raw = Vec::with_capacity((w as usize) * (h as usize) * 2);
+        for _ in 0..(w as usize) * (h as usize) {
+            raw.extend_from_slice(&px);
+        }
+        let compressed = compress_rgb555_with_dict(&raw, 1).unwrap();
+        let mut rect_bytes = Vec::with_capacity(8);
+        rect_bytes.extend_from_slice(&x.to_le_bytes());
+        rect_bytes.extend_from_slice(&y.to_le_bytes());
+        rect_bytes.extend_from_slice(&w.to_le_bytes());
+        rect_bytes.extend_from_slice(&h.to_le_bytes());
+        let mut fields = vec![Vec::new(); 11];
+        fields[0] = vec![1u8];
+        fields[1] = rect_bytes;
+        fields[2] = compressed;
+        fields
+    }
+
+    fn parse_udfr(bytes: &[u8]) -> (u64, u32, u32, u32, u32, u32, u32, &[u8]) {
+        assert!(bytes.len() >= 36);
+        assert_eq!(&bytes[0..4], b"UDFR");
+        let version = u64::from_le_bytes(bytes[4..12].try_into().unwrap());
+        let canvas_w = u32::from_le_bytes(bytes[12..16].try_into().unwrap());
+        let canvas_h = u32::from_le_bytes(bytes[16..20].try_into().unwrap());
+        let rect_x = u32::from_le_bytes(bytes[20..24].try_into().unwrap());
+        let rect_y = u32::from_le_bytes(bytes[24..28].try_into().unwrap());
+        let rect_w = u32::from_le_bytes(bytes[28..32].try_into().unwrap());
+        let rect_h = u32::from_le_bytes(bytes[32..36].try_into().unwrap());
+        let pixels = &bytes[36..];
+        assert_eq!(pixels.len(), (rect_w as usize) * (rect_h as usize) * 4);
+        (version, canvas_w, canvas_h, rect_x, rect_y, rect_w, rect_h, pixels)
+    }
+
+    #[test]
+    fn test_raw_rgba_full_and_incremental_coalescing() {
+        let mut screen = RGB555Screen::new((100, 80), ZstdDictionaryDecoder::default(), 100, 32);
+
+        screen
+            .apply(&make_rgb555_update_fields(10, 12, 8, 6, (255, 0, 0)))
+            .unwrap();
+        let (v_full, full_bytes) = screen.encode_raw_rgba_since(0);
+        assert_eq!(v_full, 2);
+        let (ver, cw, ch, rx, ry, rw, rh, px) = parse_udfr(&full_bytes);
+        assert_eq!((ver, cw, ch, rx, ry, rw, rh), (2, 100, 80, 0, 0, 100, 80));
+        let red_off = (12 * 100 + 10) * 4;
+        assert_eq!(&px[red_off..red_off + 4], &[255, 0, 0, 255]);
+        assert_eq!(&px[0..4], &[0, 0, 0, 255]);
+
+        screen
+            .apply(&make_rgb555_update_fields(20, 24, 6, 4, (0, 255, 0)))
+            .unwrap();
+        let (v_inc, inc_bytes) = screen.encode_raw_rgba_since(2);
+        assert_eq!(v_inc, 3);
+        let (ver, cw, ch, rx, ry, rw, rh, px) = parse_udfr(&inc_bytes);
+        assert_eq!((ver, cw, ch, rx, ry, rw, rh), (3, 100, 80, 20, 24, 6, 4));
+        assert!(rw < cw);
+        assert_eq!(&px[0..4], &[0, 255, 0, 255]);
+
+        screen
+            .apply(&make_rgb555_update_fields(30, 16, 4, 8, (0, 0, 255)))
+            .unwrap();
+        let (v_coal, coal_bytes) = screen.encode_raw_rgba_since(2);
+        assert_eq!(v_coal, 4);
+        let (ver, cw, ch, rx, ry, rw, rh, px) = parse_udfr(&coal_bytes);
+        assert_eq!((ver, cw, ch, rx, ry, rw, rh), (4, 100, 80, 20, 16, 14, 12));
+        let green_off = (8 * 14) * 4;
+        let blue_off = 10 * 4;
+        assert_eq!(&px[green_off..green_off + 4], &[0, 255, 0, 255]);
+        assert_eq!(&px[blue_off..blue_off + 4], &[0, 0, 255, 255]);
+    }
+
+    #[test]
+    fn test_raw_rgba_history_overflow_area_threshold_and_selection_fallback() {
+        let mut screen = RGB555Screen::new((100, 80), ZstdDictionaryDecoder::default(), 100, 32);
+        for i in 0..17u16 {
+            screen
+                .apply(&make_rgb555_update_fields(i * 2, 0, 2, 2, (255, 255, 255)))
+                .unwrap();
+        }
+        assert_eq!(screen.version, 18);
+
+        let (_, overflow_bytes) = screen.encode_raw_rgba_since(1);
+        let (_, _, _, rx, ry, rw, rh, _) = parse_udfr(&overflow_bytes);
+        assert_eq!((rx, ry, rw, rh), (0, 0, 100, 80));
+
+        let (_, exact_cap_bytes) = screen.encode_raw_rgba_since(2);
+        let (_, _, _, rx, ry, rw, rh, _) = parse_udfr(&exact_cap_bytes);
+        assert_eq!((rx, ry, rw, rh), (2, 0, 32, 2));
+
+        screen
+            .apply(&make_rgb555_update_fields(0, 0, 80, 75, (0, 255, 0)))
+            .unwrap();
+        let (_, big_area_bytes) = screen.encode_raw_rgba_since(18);
+        let (_, _, _, rx, ry, rw, rh, _) = parse_udfr(&big_area_bytes);
+        assert_eq!((rx, ry, rw, rh), (0, 0, 100, 80));
+
+        screen
+            .apply(&make_rgb555_update_fields(4, 4, 4, 4, (255, 0, 0)))
+            .unwrap();
+        let layout_fields = vec![
+            vec![0u8],
+            100i32.to_le_bytes().to_vec(),
+            80i32.to_le_bytes().to_vec(),
+            Vec::new(),
+            Vec::new(),
+            vec![0u8],
+            b"6.6.133".to_vec(),
+            vec![2u8],
+            b"0:0:50:80|50:0:100:80|\0".to_vec(),
+            0i32.to_le_bytes().to_vec(),
+            0i32.to_le_bytes().to_vec(),
+        ];
+        screen.layout = DisplayLayout::parse_from_login(&layout_fields).unwrap();
+        screen.set_monitor_selection(MonitorSelection::Index(0));
+        let (_, sel_bytes) = screen.encode_raw_rgba_since(19);
+        let (_, cw, ch, rx, ry, rw, rh, _) = parse_udfr(&sel_bytes);
+        assert_eq!((cw, ch, rx, ry, rw, rh), (50, 80, 0, 0, 50, 80));
+    }
+
+    #[test]
+    fn test_raw_rgba_single_monitor_crop_and_subset_fallback() {
+        let mut screen = RGB555Screen::new((300, 60), ZstdDictionaryDecoder::default(), 100, 32);
+        let layout_fields = vec![
+            vec![0u8],
+            300i32.to_le_bytes().to_vec(),
+            60i32.to_le_bytes().to_vec(),
+            Vec::new(),
+            Vec::new(),
+            vec![0u8],
+            b"6.6.133".to_vec(),
+            vec![3u8],
+            b"0:0:100:60|100:0:220:60|220:0:300:60|\0".to_vec(),
+            0i32.to_le_bytes().to_vec(),
+            0i32.to_le_bytes().to_vec(),
+        ];
+        screen.layout = DisplayLayout::parse_from_login(&layout_fields).unwrap();
+        screen.set_monitor_selection(MonitorSelection::Index(1));
+        let v_mon = screen.version;
+
+        screen
+            .apply(&make_rgb555_update_fields(10, 10, 12, 12, (255, 0, 0)))
+            .unwrap();
+        let (v_off, off_bytes) = screen.encode_raw_rgba_since(v_mon);
+        assert_eq!(off_bytes.len(), 36);
+        let (ver, cw, ch, rx, ry, rw, rh, _) = parse_udfr(&off_bytes);
+        assert_eq!((ver, cw, ch, rx, ry, rw, rh), (v_off, 120, 60, 0, 0, 0, 0));
+
+        screen
+            .apply(&make_rgb555_update_fields(90, 10, 25, 10, (0, 255, 0)))
+            .unwrap();
+        let (v_straddle, straddle_bytes) = screen.encode_raw_rgba_since(v_off);
+        let (ver, cw, ch, rx, ry, rw, rh, px) = parse_udfr(&straddle_bytes);
+        assert_eq!(
+            (ver, cw, ch, rx, ry, rw, rh),
+            (v_straddle, 120, 60, 0, 10, 15, 10)
+        );
+        assert_eq!(&px[0..4], &[0, 255, 0, 255]);
+
+        screen.set_monitor_selection(MonitorSelection::Subset(vec![0, 2]));
+        let v_sub = screen.version;
+        screen
+            .apply(&make_rgb555_update_fields(5, 5, 4, 4, (0, 0, 255)))
+            .unwrap();
+        let (v_sub_after, sub_bytes) = screen.encode_raw_rgba_since(v_sub);
+        let (ver, cw, ch, rx, ry, rw, rh, _) = parse_udfr(&sub_bytes);
+        assert_eq!(
+            (ver, cw, ch, rx, ry, rw, rh),
+            (v_sub_after, 300, 60, 0, 0, 300, 60)
+        );
+    }
+
+    #[test]
+    fn test_raw_rgba_scroll_cache_and_jpeg_dirty_rects() {
+        let mut screen = RGB555Screen::new((128, 96), ZstdDictionaryDecoder::default(), 100, 32);
+
+        let mut fields = make_rgb555_update_fields(10, 20, 16, 16, (255, 0, 0));
+        let mut cache_add = Vec::with_capacity(12);
+        cache_add.extend_from_slice(&10i16.to_le_bytes());
+        cache_add.extend_from_slice(&20i16.to_le_bytes());
+        cache_add.extend_from_slice(&16i16.to_le_bytes());
+        cache_add.extend_from_slice(&16i16.to_le_bytes());
+        cache_add.extend_from_slice(&7i32.to_le_bytes());
+        fields[10] = cache_add;
+        screen.apply(&fields).unwrap();
+        let v1 = screen.version;
+
+        let mut cache_ref_fields = vec![Vec::new(); 11];
+        cache_ref_fields[0] = vec![1u8];
+        cache_ref_fields[9].extend_from_slice(&80i16.to_le_bytes());
+        cache_ref_fields[9].extend_from_slice(&40i16.to_le_bytes());
+        cache_ref_fields[9].extend_from_slice(&7i32.to_le_bytes());
+        screen.apply(&cache_ref_fields).unwrap();
+        let (v2, cache_bytes) = screen.encode_raw_rgba_since(v1);
+        let (_, _, _, rx, ry, rw, rh, px) = parse_udfr(&cache_bytes);
+        assert_eq!((rx, ry, rw, rh), (80, 40, 16, 16));
+        assert_eq!(&px[0..4], &[255, 0, 0, 255]);
+
+        let mut scroll_fields = vec![Vec::new(); 11];
+        scroll_fields[0] = vec![1u8];
+        scroll_fields[6].extend_from_slice(&4i16.to_le_bytes());
+        scroll_fields[6].extend_from_slice(&10i16.to_le_bytes());
+        scroll_fields[6].extend_from_slice(&20i16.to_le_bytes());
+        scroll_fields[6].extend_from_slice(&16i16.to_le_bytes());
+        scroll_fields[6].extend_from_slice(&16i16.to_le_bytes());
+        scroll_fields[6].extend_from_slice(&12i16.to_le_bytes());
+        scroll_fields[6].extend_from_slice(&18i16.to_le_bytes());
+        scroll_fields[6].extend_from_slice(&8i16.to_le_bytes());
+        scroll_fields[6].extend_from_slice(&8i16.to_le_bytes());
+        screen.apply(&scroll_fields).unwrap();
+        let (v3, scroll_bytes) = screen.encode_raw_rgba_since(v2);
+        let (_, _, _, rx, ry, rw, rh, _) = parse_udfr(&scroll_bytes);
+        assert_eq!((rx, ry, rw, rh), (12, 18, 8, 8));
+
+        let mut jpeg_bytes = Vec::new();
+        JpegEncoder::new_with_quality(&mut jpeg_bytes, 90)
+            .write_image(&vec![200u8; 32 * 32 * 3], 32, 32, ExtendedColorType::Rgb8)
+            .unwrap();
+        let mut jpeg_fields = vec![Vec::new(); 11];
+        jpeg_fields[0] = vec![1u8];
+        jpeg_fields[7] = jpeg_bytes;
+        jpeg_fields[8].extend_from_slice(&64i16.to_le_bytes());
+        jpeg_fields[8].extend_from_slice(&64i16.to_le_bytes());
+        jpeg_fields[8].extend_from_slice(&32i16.to_le_bytes());
+        jpeg_fields[8].extend_from_slice(&32i16.to_le_bytes());
+        screen.apply(&jpeg_fields).unwrap();
+        let (_, j_bytes) = screen.encode_raw_rgba_since(v3);
+        let (_, _, _, rx, ry, rw, rh, _) = parse_udfr(&j_bytes);
+        assert_eq!((rx, ry, rw, rh), (64, 64, 32, 32));
     }
 }
