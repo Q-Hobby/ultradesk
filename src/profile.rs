@@ -841,17 +841,19 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!("uv_profile_test_{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
 
+        let expected_name = default_computer_name();
         let mgr = ProfileManager::from_custom_dir(tmp.clone());
         let host = mgr.load_or_create_host().unwrap();
         assert_eq!(host.device_id.len(), 32);
         assert_eq!(host.temp_password.len(), 8);
-        assert_eq!(host.display_name, "UltraDesk");
+        assert_eq!(host.display_name, expected_name);
+        assert!(!host.display_name.is_empty());
         assert!(host.path.exists());
 
         let client = mgr.load_or_create_client().unwrap();
         assert_eq!(client.device_id.len(), 32);
         assert_eq!(client.synthetic_mac.len(), 12);
-        assert_eq!(client.display_name, "UltraDesk");
+        assert_eq!(client.display_name, expected_name);
         assert!(client.path.exists());
 
         mgr.set_master_password(Some("Pass123456")).unwrap();

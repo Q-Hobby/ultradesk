@@ -384,13 +384,23 @@ fn spawn_reader(
     clients: Arc<Mutex<HashMap<u64, TcpStream>>>,
 ) {
     thread::spawn(move || {
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
         let mut buf: Vec<u8> = Vec::new();
         let mut chunk = vec![0u8; 64 * 1024];
 
         'outer: loop {
             match stream.read(&mut chunk) {
-                Ok(0) | Err(_) => break,
+                Ok(0) => break,
                 Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                Err(ref e)
+                    if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::TimedOut =>
+                {
+                    if !clients.lock().unwrap().contains_key(&id) {
+                        break;
+                    }
+                    continue;
+                }
+                Err(_) => break,
             }
 
             while buf.len() >= 4 {
