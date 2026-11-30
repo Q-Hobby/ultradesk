@@ -741,7 +741,7 @@ impl FileTransferManager {
             .canonicalize()
             .map_err(|e| format!("Invalid download directory: {}", e))?;
 
-        let candidate = if req_path.is_absolute() {
+        let candidate = if req_path.is_absolute() || req_path.has_root() {
             req_path.to_path_buf()
         } else {
             self.download_dir.join(req_path)

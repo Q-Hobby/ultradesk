@@ -869,6 +869,9 @@ mod tests {
 
     #[test]
     fn test_from_xdg_rejects_empty_home() {
+        let _env_guard = crate::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let prev_xdg = std::env::var_os("XDG_CONFIG_HOME");
         let prev_home = std::env::var_os("HOME");
         #[cfg(target_os = "windows")]

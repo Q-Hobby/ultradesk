@@ -2042,9 +2042,11 @@ mod tests {
 
     #[test]
     fn test_loopback_mock_update_flow() {
-        unsafe {
-            env::set_var("ULTRADESK_UPDATE_DRY_RUN", "1");
-        }
+        let _env_guard = crate::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev_dry_run = env::var_os("ULTRADESK_UPDATE_DRY_RUN");
+        env::set_var("ULTRADESK_UPDATE_DRY_RUN", "1");
 
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
         let port = listener.local_addr().unwrap().port();
@@ -2088,52 +2090,35 @@ mod tests {
             while running_clone.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
                         let mut buf = [0u8; 4096];
                         let n = stream.read(&mut buf).unwrap_or(0);
                         let req = String::from_utf8_lossy(&buf[..n]);
                         if req.contains("GET /redirect-deb ") {
                             let resp = format!(
-                                "HTTP/1.1 302 Found
-Location: http://127.0.0.1:{}/real-deb
-Content-Length: 0
-Connection: close
-
-",
+                                "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{}/real-deb\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
                                 port
                             );
                             let _ = stream.write_all(resp.as_bytes());
                         } else if req.contains("GET /real-deb ") {
                             let resp_head = format!(
-                                "HTTP/1.1 200 OK
-Content-Length: {}
-Content-Type: application/octet-stream
-Connection: close
-
-",
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: application/octet-stream\r\nConnection: close\r\n\r\n",
                                 payload_bytes.len()
                             );
                             let _ = stream.write_all(resp_head.as_bytes());
                             let _ = stream.write_all(payload_bytes);
                         } else if req.contains("GET /sha256sums ") {
                             let resp = format!(
-                                "HTTP/1.1 200 OK
-Content-Length: {}
-Content-Type: text/plain
-Connection: close
-
-{}",
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n{}",
                                 sums_content.len(),
                                 sums_content
                             );
                             let _ = stream.write_all(resp.as_bytes());
                         } else {
                             let resp = format!(
-                                "HTTP/1.1 200 OK
-Content-Length: {}
-Content-Type: application/json
-Connection: close
-
-{}",
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{}",
                                 release_json.len(),
                                 release_json
                             );
@@ -2177,6 +2162,10 @@ Connection: close
 
         running.store(false, Ordering::Relaxed);
         let _ = server_thread.join();
+        match prev_dry_run {
+            Some(v) => env::set_var("ULTRADESK_UPDATE_DRY_RUN", v),
+            None => env::remove_var("ULTRADESK_UPDATE_DRY_RUN"),
+        }
     }
 
     #[test]
@@ -2220,6 +2209,9 @@ Connection: close
 
     #[test]
     fn test_update_cache_dir_falls_back_when_home_unwritable() {
+        let _env_guard = crate::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let prev_xdg = env::var_os("XDG_CACHE_HOME");
         env::set_var("XDG_CACHE_HOME", "/homeless-shelter/.cache");
         let dir = get_private_update_cache_dir();
@@ -2235,6 +2227,11 @@ Connection: close
 
     #[test]
     fn test_arch_pkg_rejects_unmanaged_tar_root_extraction() {
+        let _env_guard = crate::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev_dry_run = env::var_os("ULTRADESK_UPDATE_DRY_RUN");
+        env::remove_var("ULTRADESK_UPDATE_DRY_RUN");
         let engine = UpdateEngine::with_target_and_url(
             InstallTarget::ArchPkg {
                 arch: "x86_64".into(),
@@ -2259,6 +2256,10 @@ Connection: close
         };
         let bad_pkg = Path::new("/tmp/ultradesk-rust-v1.0.0-x86_64-archlinux.tar.zst");
         let res = engine.execute_install_strategy(&plan, bad_pkg);
+        match prev_dry_run {
+            Some(v) => env::set_var("ULTRADESK_UPDATE_DRY_RUN", v),
+            None => env::remove_var("ULTRADESK_UPDATE_DRY_RUN"),
+        }
         assert!(res.is_err());
         assert!(res
             .unwrap_err()

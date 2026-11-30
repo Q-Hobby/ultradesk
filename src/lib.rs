@@ -26,6 +26,9 @@ pub mod windows;
 pub use gui::run_clipboard_sync_tick;
 
 #[cfg(test)]
+pub(crate) static TEST_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
 mod tests {
     use crate::audio::{
         build_wav_bytes, decode_audio_packet, encode_audio_packet, encode_sound_toggle_command,
@@ -798,6 +801,9 @@ mod tests {
         let b64 = encode_base64(b"hello-rust-uv");
         assert_eq!(decode_base64(&b64).unwrap(), b"hello-rust-uv");
 
+        let _env_guard = crate::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let test_creds_dir =
             std::env::temp_dir().join(format!("uv_creds_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&test_creds_dir);
