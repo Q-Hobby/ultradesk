@@ -562,6 +562,10 @@ pub fn ct_bytes_eq(a: &[u8], b: &[u8]) -> bool {
 
 pub fn random_32_bytes() -> [u8; 32] {
     let mut buf = [0u8; 32];
+    #[cfg(target_os = "windows")]
+    if crate::windows::fill_os_random(&mut buf) {
+        return buf;
+    }
     if let Ok(mut f) = File::open("/dev/urandom") {
         if f.read_exact(&mut buf).is_ok() {
             return buf;

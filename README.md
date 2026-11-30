@@ -8,7 +8,7 @@
   <h2 align="center">UltraDesk</h2>
 
   <p align="center">
-    <b>A fast, lightweight remote desktop client and host for Linux and macOS that connects directly to UltraViewer on Windows</b>
+    <b>A fast, lightweight remote desktop client and host for Windows, Linux, and macOS that connects directly to UltraViewer on Windows</b>
     <br />
     <a href="https://ultradesk-rust.pages.dev/"><strong>Discover the package repository »</strong></a>
     <br />
@@ -46,13 +46,13 @@
 
 <br />
 
-**UltraDesk** (`ultradesk-rust`) lets you connect to a remote computer or share your screen from one simple desktop app on Linux and macOS. It connects directly with **UltraViewer on Windows**, so you can control a Windows PC running UltraViewer from Linux or macOS, or let a Windows UltraViewer user connect to your Linux or macOS desktop without any extra bridge or configuration.
+**UltraDesk** (`ultradesk-rust`) lets you connect to a remote computer or share your screen from one simple desktop app on Windows, Linux, and macOS. It connects directly with **UltraViewer on Windows**, so you can control a Windows PC running UltraViewer from Windows, Linux, or macOS, or let a Windows UltraViewer user connect to your desktop without any extra bridge or configuration.
 
 ### Key Highlights
 
-- **Direct UltraViewer on Windows compatibility**: Connect straight from Linux or macOS to any Windows PC running UltraViewer, or let a Windows UltraViewer user support your Linux or macOS machine using the standard 9-digit ID and password.
+- **Direct UltraViewer on Windows compatibility**: Connect straight from Windows, Linux, or macOS to any Windows PC running UltraViewer, or let a Windows UltraViewer user support your machine using the standard 9-digit ID and password.
 - **Connect and share in one window**: View and control a remote partner or share your own screen for remote support from a single interface.
-- **Native on Linux and macOS**: Runs smoothly on macOS (Apple Silicon and Intel) as well as Linux desktops (Wayland and X11).
+- **Native on Windows, Linux, and macOS**: Runs natively on Windows (x64 and ARM64), macOS (Apple Silicon and Intel), and Linux desktops (Wayland and X11).
 - **Built-in session tools**: Chat in real time, send and receive files, sync clipboards automatically, stream remote desktop audio, and switch between multiple monitors.
 - **Built-in AI MCP server**: Let AI assistants (Claude Desktop, Cursor, Claude Code, VS Code) view screenshots, move the mouse, type text, sync clipboards, and transfer files via the Model Context Protocol (`ultradesk-rust mcp` or `ws://127.0.0.1:9333`).
 - **Safe by default**: Protects sessions with end-to-end encryption, supports an optional unattended password for personal machines, and blocks repeated failed login attempts.
@@ -82,7 +82,23 @@ open /Applications/UltraDesk.app
 
 ---
 
-### 2. Ubuntu, Debian, Linux Mint, and Pop!_OS
+### 2. Windows (`x86_64` & `arm64`)
+
+1. Download the `.zip` archive for your CPU architecture from [GitHub Releases](https://github.com/dtrh95/ultradesk/releases):
+   - **64-bit Intel/AMD (`x86_64`)**: `ultradesk-rust-v1.0.10-x86_64-windows.zip`
+   - **Windows on ARM (`arm64`)**: `ultradesk-rust-v1.0.10-arm64-windows.zip`
+2. Extract the archive into a folder, keep `ultradesk-rust.exe`, `viewer.html`, and `8bit.dat` in the same directory, and run `ultradesk-rust.exe`.
+
+```powershell
+Expand-Archive -Path .\ultradesk-rust-v1.0.10-x86_64-windows.zip -DestinationPath .\UltraDesk
+.\UltraDesk\ultradesk-rust.exe
+```
+
+> **Note for Windows users**: Microsoft Edge WebView2 Runtime comes pre-installed on Windows 10 and Windows 11. If an older Windows installation prompts for it, install the [Microsoft Edge WebView2 Evergreen Runtime](https://developer.microsoft.com/en-us/microsoft-edge/webview2/).
+
+---
+
+### 3. Ubuntu, Debian, Linux Mint, and Pop!_OS
 
 #### Option A: Install via official APT repository (Recommended for automatic updates)
 
@@ -105,7 +121,7 @@ sudo apt install -y "./ultradesk-rust_1.0.10-1_amd64_${CODENAME}.deb"
 
 ---
 
-### 3. Fedora, RHEL, AlmaLinux, and Rocky Linux
+### 4. Fedora, RHEL, AlmaLinux, and Rocky Linux
 
 ```bash
 RELEASEVER=$(rpm -E %fedora)
@@ -114,7 +130,7 @@ sudo dnf install -y "https://github.com/dtrh95/ultradesk/releases/latest/downloa
 
 ---
 
-### 4. openSUSE Tumbleweed and Leap
+### 5. openSUSE Tumbleweed and Leap
 
 ```bash
 sudo zypper install -y "https://github.com/dtrh95/ultradesk/releases/latest/download/ultradesk-rust-1.0.10-1.x86_64.tumbleweed.rpm"
@@ -122,7 +138,7 @@ sudo zypper install -y "https://github.com/dtrh95/ultradesk/releases/latest/down
 
 ---
 
-### 5. Arch Linux, Manjaro, and EndeavourOS
+### 6. Arch Linux, Manjaro, and EndeavourOS
 
 ```bash
 curl -fLO "https://github.com/dtrh95/ultradesk/releases/latest/download/ultradesk-rust-v1.0.10-x86_64-archlinux.tar.zst"
@@ -132,7 +148,7 @@ sudo tar --zstd -xvf ultradesk-rust-v1.0.10-x86_64-archlinux.tar.zst -C /
 
 ---
 
-### 6. NixOS and Nix Flakes
+### 7. NixOS and Nix Flakes
 
 Run directly with Nix Flakes:
 
@@ -144,9 +160,9 @@ nix run github:dtrh95/ultradesk#ultradesk-rust-head
 
 ### Quick Start
 
-1. **Launch UltraDesk** from your application menu or run `ultradesk-rust` in a terminal.
-2. **To control a remote computer (Windows UltraViewer, Linux, or macOS)**: Enter your partner's 9-digit **Partner ID** and **Password** from UltraViewer on Windows (or UltraDesk on Linux and macOS), then click **Connect**.
-3. **To let someone control your computer**: Share your **My ID** and temporary **Password** shown in the app with a partner using UltraViewer on Windows or UltraDesk on Linux and macOS. You can also set a permanent password in the app settings for unattended access.
+1. **Launch UltraDesk** from your application menu or run `ultradesk-rust` in a terminal (`ultradesk-rust.exe` on Windows).
+2. **To control a remote computer (Windows UltraViewer, Linux, or macOS)**: Enter your partner's 9-digit **Partner ID** and **Password** from UltraViewer on Windows (or UltraDesk on Windows, Linux, and macOS), then click **Connect**.
+3. **To let someone control your computer**: Share your **My ID** and temporary **Password** shown in the app with a partner using UltraViewer on Windows or UltraDesk on Windows, Linux, and macOS. You can also set a permanent password in the app settings for unattended access.
 4. **Switching monitors**: Use the top toolbar inside an active session to view all displays (`ALL`) or focus on a specific monitor (`M1`, `M2`).
 
 > **Note for Linux Wayland users**: To allow a remote partner to control your mouse and keyboard on Wayland, grant your user account access to `/dev/uinput`:
@@ -197,6 +213,7 @@ If you want to compile UltraDesk from source to contribute or customize:
 - **openSUSE:** `sudo zypper install -y cargo rust pkg-config libopenssl-devel libxcb-devel libX11-devel libXtst-devel libXrandr-devel libzstd-devel gtk3-devel webkit2gtk3-devel libsoup-devel`
 - **Arch:** `sudo pacman -S --needed base-devel rust pkgconf openssl libxcb libx11 libxtst libxrandr zstd gtk3 webkit2gtk-4.1 libsoup3`
 - **macOS:** `xcode-select --install` and install Rust via [rustup.rs](https://rustup.rs/)
+- **Windows:** [Visual Studio Build Tools](https://visualstudio.microsoft.com/downloads/) (Desktop development with C++ workload) and Rust via [rustup.rs](https://rustup.rs/)
 
 ### Install
 
@@ -214,6 +231,15 @@ ARCH=$(uname -m)
 TARGET=$(rustc -vV | sed -n 's/host: //p')
 cargo build --release --target "${TARGET}"
 ./packaging/macos/package-macos.sh "${TARGET}" "${ARCH}" "v1.0.10"
+```
+
+On Windows, you can compile the release binary and create a distributable `.zip` archive in PowerShell:
+
+```powershell
+$Arch = if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { 'arm64' } else { 'x86_64' }
+$Target = if ($Arch -eq 'arm64') { 'aarch64-pc-windows-msvc' } else { 'x86_64-pc-windows-msvc' }
+cargo build --release --locked --target $Target
+powershell -ExecutionPolicy Bypass -File packaging\windows\package-windows.ps1 -Target $Target -Arch $Arch -Version v1.0.10
 ```
 
 ---

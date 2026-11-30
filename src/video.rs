@@ -1,6 +1,7 @@
 use crate::protocol::encode_byte_array_fields;
 use crate::screen::{rgb555_lut, MAX_DISPLAY_HEIGHT, MAX_DISPLAY_PIXELS, MAX_DISPLAY_WIDTH};
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
+#[cfg(target_os = "linux")]
 use std::path::Path;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::OnceLock;
@@ -28,6 +29,8 @@ const MAX_PPM_HEADER_BYTES: usize = 256;
 pub enum H264EncoderBackend {
     Vaapi(String),
     Nvenc,
+    Amf,
+    Qsv,
     VideoToolbox,
     Libx264,
 }
@@ -37,6 +40,8 @@ impl H264EncoderBackend {
         match self {
             Self::Vaapi(_) => "h264_vaapi",
             Self::Nvenc => "h264_nvenc",
+            Self::Amf => "h264_amf",
+            Self::Qsv => "h264_qsv",
             Self::VideoToolbox => "h264_videotoolbox",
             Self::Libx264 => "libx264",
         }
@@ -182,6 +187,14 @@ pub fn detect_h264_encoder() -> Option<H264EncoderBackend> {
                 let backend = H264EncoderBackend::Nvenc;
                 return probe_backend(&backend).then_some(backend);
             }
+            "amf" => {
+                let backend = H264EncoderBackend::Amf;
+                return probe_backend(&backend).then_some(backend);
+            }
+            "qsv" => {
+                let backend = H264EncoderBackend::Qsv;
+                return probe_backend(&backend).then_some(backend);
+            }
             "videotoolbox" => {
                 let backend = H264EncoderBackend::VideoToolbox;
                 return probe_backend(&backend).then_some(backend);
@@ -213,7 +226,14 @@ fn probe_default_backend() -> Option<H264EncoderBackend> {
         candidates.push(H264EncoderBackend::VideoToolbox);
         candidates.push(H264EncoderBackend::Libx264);
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(target_os = "windows")]
+    {
+        candidates.push(H264EncoderBackend::Nvenc);
+        candidates.push(H264EncoderBackend::Amf);
+        candidates.push(H264EncoderBackend::Qsv);
+        candidates.push(H264EncoderBackend::Libx264);
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     {
         candidates.push(H264EncoderBackend::Libx264);
     }
@@ -242,6 +262,10 @@ fn probe_backend(backend: &H264EncoderBackend) -> bool {
     }
 }
 
+fn configure_subprocess(cmd: &mut Command) {
+    crate::windows::configure_no_window(cmd);
+}
+
 struct ChildPipeProcess {
     child: Child,
     stdin: Option<BufWriter<ChildStdin>>,
@@ -250,6 +274,7 @@ struct ChildPipeProcess {
 
 impl ChildPipeProcess {
     fn spawn(cmd: &mut Command) -> io::Result<Self> {
+        configure_subprocess(cmd);
         let mut child = cmd
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -321,7 +346,12 @@ fn wait_readable(stdout: &ChildStdout, deadline: Instant) -> io::Result<()> {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(target_os = "windows")]
+fn wait_readable(stdout: &ChildStdout, deadline: Instant) -> io::Result<()> {
+    crate::windows::wait_pipe_readable(stdout, deadline)
+}
+
+#[cfg(not(any(unix, target_os = "windows")))]
 fn wait_readable(_stdout: &ChildStdout, _deadline: Instant) -> io::Result<()> {
     Ok(())
 }
@@ -676,6 +706,58 @@ fn build_encoder_command(
                 &buf_arg,
             ]);
         }
+        H264EncoderBackend::Amf => {
+            cmd.args([
+                "-vf",
+                "format=yuv420p",
+                "-c:v",
+                "h264_amf",
+                "-profile:v",
+                "constrained_baseline",
+                "-usage",
+                "ultralowlatency",
+                "-quality",
+                "speed",
+                "-rc",
+                "cbr",
+                "-bf",
+                "0",
+                "-g",
+                "60",
+                "-b:v",
+                &br_arg,
+                "-maxrate",
+                &max_br_arg,
+                "-bufsize",
+                &buf_arg,
+            ]);
+        }
+        H264EncoderBackend::Qsv => {
+            cmd.args([
+                "-vf",
+                "format=nv12",
+                "-c:v",
+                "h264_qsv",
+                "-profile:v",
+                "baseline",
+                "-preset",
+                "veryfast",
+                "-look_ahead",
+                "0",
+                "-async_depth",
+                "1",
+                "-bf",
+                "0",
+                "-g",
+                "60",
+                "-b:v",
+                &br_arg,
+                "-maxrate",
+                &max_br_arg,
+                "-bufsize",
+                &buf_arg,
+            ]);
+        }
         H264EncoderBackend::VideoToolbox => {
             cmd.args([
                 "-vf",
@@ -786,8 +868,9 @@ impl H264Decoder {
     pub fn is_available() -> bool {
         static AVAILABLE: OnceLock<bool> = OnceLock::new();
         *AVAILABLE.get_or_init(|| {
-            Command::new("ffmpeg")
-                .arg("-version")
+            let mut cmd = Command::new("ffmpeg");
+            configure_subprocess(&mut cmd);
+            cmd.arg("-version")
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())

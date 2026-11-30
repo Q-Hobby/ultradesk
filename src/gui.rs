@@ -644,6 +644,11 @@ fn run_native_gui_inner(
         let menu = build_native_menubar();
         #[cfg(target_os = "macos")]
         menu.init_for_nsapp();
+        #[cfg(target_os = "windows")]
+        {
+            use tao::platform::windows::WindowExtWindows;
+            let _ = unsafe { menu.init_for_hwnd(window.hwnd()) };
+        }
         let menu_proxy = event_loop.create_proxy();
         muda::MenuEvent::set_event_handler(Some(move |event: muda::MenuEvent| {
             let _ = menu_proxy.send_event(UserEvent::MenuEvent(event));

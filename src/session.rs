@@ -246,13 +246,23 @@ fn local_hostname() -> String {
             return h.trim().to_string();
         }
     }
+    #[cfg(target_os = "windows")]
+    if let Ok(h) = std::env::var("COMPUTERNAME") {
+        if !h.trim().is_empty() {
+            return h.trim().to_string();
+        }
+    }
     if let Ok(h) = fs::read_to_string("/etc/hostname") {
         let trimmed = h.trim();
         if !trimmed.is_empty() {
             return trimmed.to_string();
         }
     }
-    if let Ok(out) = std::process::Command::new("hostname").arg("-s").output() {
+    let mut host_cmd = std::process::Command::new("hostname");
+    crate::windows::configure_no_window(&mut host_cmd);
+    #[cfg(not(target_os = "windows"))]
+    host_cmd.arg("-s");
+    if let Ok(out) = host_cmd.output() {
         if out.status.success() {
             let trimmed = String::from_utf8_lossy(&out.stdout).trim().to_string();
             if !trimmed.is_empty() {
@@ -260,7 +270,9 @@ fn local_hostname() -> String {
             }
         }
     }
-    if cfg!(target_os = "macos") {
+    if cfg!(target_os = "windows") {
+        "windows-host".to_string()
+    } else if cfg!(target_os = "macos") {
         "mac-host".to_string()
     } else {
         "linux-host".to_string()
@@ -789,12 +801,21 @@ fn valid_absolute_env_path(key: &str) -> Option<PathBuf> {
 }
 
 pub fn credentials_file_path() -> PathBuf {
-    let base = match valid_absolute_env_path("XDG_CONFIG_HOME") {
-        Some(x) => x,
-        None => match valid_absolute_env_path("HOME") {
+    let base = if let Some(x) = valid_absolute_env_path("XDG_CONFIG_HOME") {
+        x
+    } else if cfg!(target_os = "windows") {
+        match valid_absolute_env_path("APPDATA")
+            .or_else(|| valid_absolute_env_path("USERPROFILE").map(|h| h.join(".config")))
+            .or_else(|| valid_absolute_env_path("HOME").map(|h| h.join(".config")))
+        {
+            Some(b) => b,
+            None => return crate::profile::fallback_private_config_dir().join("credentials.json"),
+        }
+    } else {
+        match valid_absolute_env_path("HOME") {
             Some(h) => h.join(".config"),
             None => return crate::profile::fallback_private_config_dir().join("credentials.json"),
-        },
+        }
     };
     let new_path = base.join("ultradesk-rust").join("credentials.json");
     let legacy_path = base.join("ultraviewer-linux").join("credentials.json");

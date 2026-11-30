@@ -479,10 +479,59 @@ jobs:
             ultradesk-rust-*-${{ matrix.arch }}-macos.app.tar.gz
           retention-days: 1
 
+  build-windows:
+    name: Windows [${{ matrix.arch }}]
+    needs: [verify-tag-pusher]
+    if: github.actor == 'dtrh95' && (github.triggering_actor == 'dtrh95' || github.triggering_actor == 'github-actions[bot]') && startsWith(github.ref, 'refs/tags/v')
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-pc-windows-msvc
+            arch: x86_64
+          - target: aarch64-pc-windows-msvc
+            arch: arm64
+
+    runs-on: windows-latest
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+
+      - name: Setup Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: '22'
+
+      - name: Build Angular Web Viewer
+        working-directory: web
+        run: npm ci && npm run build
+
+      - name: Install Rust target ${{ matrix.target }}
+        run: rustup target add "${{ matrix.target }}"
+
+      - name: Build Windows release binary (${{ matrix.arch }})
+        run: cargo build --release --locked --target "${{ matrix.target }}"
+
+      - name: Run unit and security tests on Windows (x86_64)
+        if: matrix.arch == 'x86_64'
+        run: cargo test --release --target x86_64-pc-windows-msvc
+
+      - name: Package Windows zip archive (${{ matrix.arch }})
+        env:
+          REF_NAME: ${{ github.ref_name }}
+        run: pwsh -File packaging/windows/package-windows.ps1 -Target "${{ matrix.target }}" -Arch "${{ matrix.arch }}" -Version "${env:REF_NAME}"
+
+      - name: Upload Windows artifact (${{ matrix.arch }})
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: windows-${{ matrix.arch }}
+          path: ultradesk-rust-*-${{ matrix.arch }}-windows.zip
+          retention-days: 1
+
   release:
     name: Create GitHub Release
     if: github.actor == 'dtrh95' && (github.triggering_actor == 'dtrh95' || github.triggering_actor == 'github-actions[bot]') && startsWith(github.ref, 'refs/tags/v')
-    needs: [build-deb, build-rpm-fedora, build-rpm-opensuse, build-arch, build-macos]
+    needs: [build-deb, build-rpm-fedora, build-rpm-opensuse, build-arch, build-macos, build-windows]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -524,6 +573,7 @@ jobs:
             artifacts/**/*-linux.tar.gz
             artifacts/macos-*/**/*.dmg
             artifacts/macos-*/**/*.app.tar.gz
+            artifacts/windows-*/**/*.zip
             artifacts/SHA256SUMS.txt
           generate_release_notes: true
           draft: false

@@ -13,6 +13,7 @@ use image::codecs::jpeg::JpegEncoder;
 use image::{ExtendedColorType, ImageEncoder};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
+#[cfg(not(target_os = "windows"))]
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream, UdpSocket};
@@ -20,12 +21,19 @@ use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
+#[cfg(not(target_os = "windows"))]
 use x11rb::connection::{Connection, RequestConnection};
+#[cfg(not(target_os = "windows"))]
 use x11rb::protocol::randr::ConnectionExt as _;
+#[cfg(not(target_os = "windows"))]
 use x11rb::protocol::shm::ConnectionExt as _;
+#[cfg(not(target_os = "windows"))]
 use x11rb::protocol::xproto::{self, ConnectionExt as _, ImageFormat, ImageOrder};
+#[cfg(not(target_os = "windows"))]
 use x11rb::protocol::xtest::ConnectionExt as _;
+#[cfg(not(target_os = "windows"))]
 use x11rb::rust_connection::RustConnection;
+#[cfg(not(target_os = "windows"))]
 use x11rb::wrapper::ConnectionExt as _;
 
 pub const FIRST_FRAME_NUMBER: i32 = i32::MIN + 2;
@@ -2344,14 +2352,17 @@ pub fn pointer_action(event: &HostInputEvent, wheel_remainder: &mut i32) -> Poin
     }
 }
 
+#[cfg(not(target_os = "windows"))]
 struct X11ShmSegment {
     seg: u32,
     addr: *mut u8,
     size: usize,
 }
 
+#[cfg(not(target_os = "windows"))]
 unsafe impl Send for X11ShmSegment {}
 
+#[cfg(not(target_os = "windows"))]
 impl X11ShmSegment {
     fn create(conn: &RustConnection, size: usize) -> Option<Self> {
         unsafe {
@@ -2392,6 +2403,7 @@ impl X11ShmSegment {
     }
 }
 
+#[cfg(not(target_os = "windows"))]
 pub struct X11Capturer {
     conn: RustConnection,
     root: xproto::Window,
@@ -2400,6 +2412,7 @@ pub struct X11Capturer {
     shm: Option<X11ShmSegment>,
 }
 
+#[cfg(not(target_os = "windows"))]
 impl X11Capturer {
     pub fn connect() -> Result<Self, String> {
         if std::env::var_os("DISPLAY").is_none_or(|d| d.is_empty()) {
@@ -2540,6 +2553,7 @@ impl X11Capturer {
     }
 }
 
+#[cfg(not(target_os = "windows"))]
 impl Drop for X11Capturer {
     fn drop(&mut self) {
         if let Some(mut shm) = self.shm.take() {
@@ -2560,6 +2574,7 @@ pub fn rgb555_bottom_up_to_top_down(bottom_up: &[u8], width: usize) -> Vec<u8> {
     top_down
 }
 
+#[cfg(not(target_os = "windows"))]
 impl Capturer for X11Capturer {
     fn enumerate_displays(&mut self) -> Result<Vec<MonitorRect>, String> {
         let root = self.root_rect()?;
@@ -2609,6 +2624,7 @@ impl Capturer for X11Capturer {
     }
 }
 
+#[cfg(not(target_os = "windows"))]
 pub struct X11Injector {
     conn: RustConnection,
     root: xproto::Window,
@@ -2622,6 +2638,7 @@ pub struct X11Injector {
     wheel_remainder: i32,
 }
 
+#[cfg(not(target_os = "windows"))]
 impl X11Injector {
     pub fn connect() -> Result<Self, String> {
         if std::env::var_os("DISPLAY").is_none_or(|d| d.is_empty()) {
@@ -2767,6 +2784,7 @@ impl X11Injector {
     }
 }
 
+#[cfg(not(target_os = "windows"))]
 impl Injector for X11Injector {
     fn inject_event(&mut self, packet: &[u8]) -> Result<(), String> {
         let Some(event) = decode_host_input(packet) else {
@@ -2971,6 +2989,7 @@ impl Capturer for WaylandGrimCapturer {
                 }
             }
         }
+        #[cfg(not(target_os = "windows"))]
         if let Ok(mut x11) = X11Capturer::connect() {
             if let Ok(mons) = x11.enumerate_displays() {
                 let max_r = mons.iter().map(|m| m.right).max().unwrap_or(0) as u32;
@@ -4182,63 +4201,76 @@ impl DesktopBackend {
     }
 
     pub fn auto_detect() -> Self {
-        let shared_size = Arc::new(Mutex::new((1920u32, 1080u32)));
-        if cfg!(target_os = "macos") {
-            if let Ok(capturer) = MacOsCapturer::probe(shared_size.clone()) {
+        #[cfg(target_os = "windows")]
+        {
+            if let Ok(capturer) = crate::windows::WindowsCapturer::probe() {
                 return Self {
-                    name: "MacOsCoreGraphicsBackend",
+                    name: "WindowsGdiSendInputBackend",
                     capturer: Box::new(capturer),
-                    injector: Box::new(MacOsCommandInjector::new(true)),
+                    injector: Box::new(crate::windows::WindowsInjector::new()),
                 };
             }
         }
-        if is_wayland_session() {
-            if let Ok(capturer) = WaylandGrimCapturer::probe(shared_size.clone()) {
-                if let Ok(injector) = UinputInjector::connect(shared_size.clone()) {
+        #[cfg(not(target_os = "windows"))]
+        {
+            let shared_size = Arc::new(Mutex::new((1920u32, 1080u32)));
+            if cfg!(target_os = "macos") {
+                if let Ok(capturer) = MacOsCapturer::probe(shared_size.clone()) {
                     return Self {
-                        name: "WaylandGrimUinputBackend",
+                        name: "MacOsCoreGraphicsBackend",
                         capturer: Box::new(capturer),
-                        injector: Box::new(injector),
+                        injector: Box::new(MacOsCommandInjector::new(true)),
                     };
+                }
+            }
+            if is_wayland_session() {
+                if let Ok(capturer) = WaylandGrimCapturer::probe(shared_size.clone()) {
+                    if let Ok(injector) = UinputInjector::connect(shared_size.clone()) {
+                        return Self {
+                            name: "WaylandGrimUinputBackend",
+                            capturer: Box::new(capturer),
+                            injector: Box::new(injector),
+                        };
+                    }
+                    if let Ok(injector) = X11Injector::connect() {
+                        return Self {
+                            name: "WaylandGrimXtestBackend",
+                            capturer: Box::new(capturer),
+                            injector: Box::new(injector),
+                        };
+                    }
+                    return Self {
+                        name: "WaylandGrimCommandBackend",
+                        capturer: Box::new(capturer),
+                        injector: Box::new(X11CommandInjector::new(true)),
+                    };
+                }
+            }
+            if let Ok(mut capturer) = X11Capturer::connect() {
+                if let Ok(mons) = capturer.enumerate_displays() {
+                    let w = mons.iter().map(|m| m.right).max().unwrap_or(1920) as u32;
+                    let h = mons.iter().map(|m| m.bottom).max().unwrap_or(1080) as u32;
+                    *shared_size.lock().unwrap() = (w.max(1), h.max(1));
                 }
                 if let Ok(injector) = X11Injector::connect() {
+                    let name = if capturer.shm_supported {
+                        "X11ShmXtestBackend"
+                    } else {
+                        "X11GetImageXtestBackend"
+                    };
                     return Self {
-                        name: "WaylandGrimXtestBackend",
+                        name,
                         capturer: Box::new(capturer),
                         injector: Box::new(injector),
                     };
                 }
-                return Self {
-                    name: "WaylandGrimCommandBackend",
-                    capturer: Box::new(capturer),
-                    injector: Box::new(X11CommandInjector::new(true)),
-                };
-            }
-        }
-        if let Ok(mut capturer) = X11Capturer::connect() {
-            if let Ok(mons) = capturer.enumerate_displays() {
-                let w = mons.iter().map(|m| m.right).max().unwrap_or(1920) as u32;
-                let h = mons.iter().map(|m| m.bottom).max().unwrap_or(1080) as u32;
-                *shared_size.lock().unwrap() = (w.max(1), h.max(1));
-            }
-            if let Ok(injector) = X11Injector::connect() {
-                let name = if capturer.shm_supported {
-                    "X11ShmXtestBackend"
-                } else {
-                    "X11GetImageXtestBackend"
-                };
-                return Self {
-                    name,
-                    capturer: Box::new(capturer),
-                    injector: Box::new(injector),
-                };
-            }
-            if let Ok(injector) = UinputInjector::connect(shared_size) {
-                return Self {
-                    name: "X11UinputBackend",
-                    capturer: Box::new(capturer),
-                    injector: Box::new(injector),
-                };
+                if let Ok(injector) = UinputInjector::connect(shared_size) {
+                    return Self {
+                        name: "X11UinputBackend",
+                        capturer: Box::new(capturer),
+                        injector: Box::new(injector),
+                    };
+                }
             }
         }
         Self::headless(1280, 720)
@@ -4300,6 +4332,33 @@ struct HostSessionInner {
     peer_throttles: std::collections::HashMap<String, LoginThrottle>,
 }
 
+fn fallback_os_username() -> &'static str {
+    if cfg!(target_os = "windows") {
+        "windows"
+    } else if cfg!(target_os = "macos") {
+        "macos"
+    } else {
+        "linux"
+    }
+}
+
+fn resolve_registration_username() -> String {
+    let fallback = fallback_os_username();
+    let user_raw = std::env::var("USER")
+        .or_else(|_| std::env::var("USERNAME"))
+        .unwrap_or_else(|_| fallback.to_string());
+    let user_clean: String = user_raw
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .take(24)
+        .collect();
+    if user_clean.is_empty() {
+        fallback.to_string()
+    } else {
+        user_clean
+    }
+}
+
 pub fn query_live_host_id(
     device_id: &str,
     hardware_mac: &str,
@@ -4331,19 +4390,7 @@ pub fn query_live_host_id_at(
 ) -> Result<String, String> {
     let local_ip = detect_local_ip();
     let computer_b64 = encode_base64(display_name.as_bytes());
-    let user_raw = std::env::var("USER")
-        .or_else(|_| std::env::var("USERNAME"))
-        .unwrap_or_else(|_| "linux".to_string());
-    let user_clean: String = user_raw
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
-        .take(24)
-        .collect();
-    let user_name = if user_clean.is_empty() {
-        "linux"
-    } else {
-        &user_clean
-    };
+    let user_name = resolve_registration_username();
     let candidates = candidate_registration_macs(hardware_mac);
     for active_mac in &candidates {
         let cmd = build_host_registration_command(
@@ -4353,7 +4400,7 @@ pub fn query_live_host_id_at(
             &computer_b64,
             active_mac,
             master_password_proof,
-            user_name,
+            &user_name,
         )?;
         let mut reg = RegistrationTransport::new(5.0, 1024 * 1024, true)?;
         reg.connect_with_tls(reg_host, reg_port, use_tls)?;
@@ -5068,19 +5115,7 @@ impl HostSession {
         };
         let local_ip = detect_local_ip();
         let computer_b64 = encode_base64(display_name.as_bytes());
-        let user_raw = std::env::var("USER")
-            .or_else(|_| std::env::var("USERNAME"))
-            .unwrap_or_else(|_| "linux".to_string());
-        let user_clean: String = user_raw
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
-            .take(24)
-            .collect();
-        let user_name = if user_clean.is_empty() {
-            "linux"
-        } else {
-            &user_clean
-        };
+        let user_name = resolve_registration_username();
         let candidates = candidate_registration_macs(&mac);
         let mut mac_idx = 0usize;
 
@@ -5096,7 +5131,7 @@ impl HostSession {
                 &computer_b64,
                 active_mac,
                 master_proof.as_deref(),
-                user_name,
+                &user_name,
             ) else {
                 if let Some(tx) = ready_tx.take() {
                     let _ = tx.send(());

@@ -430,6 +430,13 @@ fn spawn_reader(
 }
 
 fn random_16_bytes() -> [u8; 16] {
+    #[cfg(target_os = "windows")]
+    {
+        let mut b = [0u8; 16];
+        if crate::windows::fill_os_random(&mut b) {
+            return b;
+        }
+    }
     if let Ok(mut f) = fs::File::open("/dev/urandom") {
         use std::io::Read;
         let mut b = [0u8; 16];

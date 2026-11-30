@@ -1,6 +1,7 @@
 use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpStream;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::time::Instant;
 
@@ -402,12 +403,20 @@ fn test_profile_and_credentials_permissions_and_locked_master_password() {
     let client = mgr.load_or_create_client().unwrap();
     let host = mgr.load_or_create_host().unwrap();
 
-    let dir_mode = fs::metadata(&tmp_dir).unwrap().permissions().mode() & 0o777;
-    let client_mode = fs::metadata(&client.path).unwrap().permissions().mode() & 0o777;
-    let host_mode = fs::metadata(&host.path).unwrap().permissions().mode() & 0o777;
-    assert_eq!(dir_mode, 0o700);
-    assert_eq!(client_mode, 0o600);
-    assert_eq!(host_mode, 0o600);
+    #[cfg(unix)]
+    {
+        let dir_mode = fs::metadata(&tmp_dir).unwrap().permissions().mode() & 0o777;
+        let client_mode = fs::metadata(&client.path).unwrap().permissions().mode() & 0o777;
+        let host_mode = fs::metadata(&host.path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700);
+        assert_eq!(client_mode, 0o600);
+        assert_eq!(host_mode, 0o600);
+    }
+    #[cfg(not(unix))]
+    {
+        assert!(client.path.is_file());
+        assert!(host.path.is_file());
+    }
 
     fs::write(tmp_dir.join(MASTER_PASSWORD_FILE), b"corrupted-non-hex\n").unwrap();
     assert!(mgr.load_or_create_host().is_err());

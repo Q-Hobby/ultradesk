@@ -167,17 +167,22 @@ fn find_asset_file(file_name: &str) -> Option<PathBuf> {
     if file_name.contains('/') || file_name.contains('\\') || file_name.contains("..") {
         return None;
     }
-    let user_config_asset = env::var("XDG_CONFIG_HOME")
-        .ok()
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| {
-            env::var("HOME")
-                .ok()
-                .map(|h| PathBuf::from(h).join(".config"))
-        })
-        .map(|base| base.join("ultradesk-rust").join(file_name))
-        .unwrap_or_default();
+    let env_config_asset = |key: &str, suffix: Option<&str>| -> PathBuf {
+        env::var(key)
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .map(|v| {
+                let p = PathBuf::from(v);
+                match suffix {
+                    Some(s) => p.join(s),
+                    None => p,
+                }
+            })
+            .map(|base| base.join("ultradesk-rust").join(file_name))
+            .unwrap_or_default()
+    };
+    let xdg_asset = env_config_asset("XDG_CONFIG_HOME", None);
+    let home_asset = env_config_asset("HOME", Some(".config"));
     let exe_dir_asset = env::current_exe()
         .ok()
         .and_then(|p| p.canonicalize().ok())
@@ -231,50 +236,77 @@ fn find_asset_file(file_name: &str) -> Option<PathBuf> {
             Some(res_dir.join(file_name))
         })
         .unwrap_or_default();
-    let candidates = [
-        exe_share_asset,
-        exe_bundle_asset,
-        exe_dir_asset,
-        user_config_asset,
-    ];
+    let mut candidates = vec![exe_share_asset, exe_bundle_asset, exe_dir_asset, xdg_asset];
+    #[cfg(target_os = "windows")]
+    {
+        candidates.push(env_config_asset("APPDATA", None));
+        candidates.push(env_config_asset("USERPROFILE", Some(".config")));
+    }
+    candidates.push(home_asset);
     candidates
         .into_iter()
         .find(|p| !p.as_os_str().is_empty() && p.is_file())
 }
 
 fn open_url_in_browser(url: &str) -> bool {
-    let launchers: &[(&str, &[&str])] = if cfg!(target_os = "macos") {
-        &[
-            ("open", &[url]),
-            ("xdg-open", &[url]),
-            ("gio", &["open", url]),
-            ("sensible-browser", &[url]),
-            ("x-www-browser", &[url]),
-        ]
-    } else {
-        &[
-            ("xdg-open", &[url]),
-            ("gio", &["open", url]),
-            ("sensible-browser", &[url]),
-            ("x-www-browser", &[url]),
-        ]
-    };
-    for (bin, args) in launchers {
-        if let Ok(child) = Command::new(bin)
-            .args(*args)
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        if !(url.starts_with("http://") || url.starts_with("https://"))
+            || url.chars().any(|c| {
+                c.is_whitespace() || matches!(c, '"' | '%' | '\0' | '\r' | '\n' | '<' | '>' | '|')
+            })
+        {
+            return false;
+        }
+        let mut cmd = Command::new("cmd");
+        cmd.raw_arg(format!("/C start \"\" \"{url}\""))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-        {
+            .stderr(Stdio::null());
+        ultradesk_rust::windows::configure_no_window(&mut cmd);
+        if let Ok(child) = cmd.spawn() {
             drop(child);
             return true;
         }
+        false
     }
-    false
+    #[cfg(not(target_os = "windows"))]
+    {
+        let launchers: &[(&str, &[&str])] = if cfg!(target_os = "macos") {
+            &[
+                ("open", &[url]),
+                ("xdg-open", &[url]),
+                ("gio", &["open", url]),
+                ("sensible-browser", &[url]),
+                ("x-www-browser", &[url]),
+            ]
+        } else {
+            &[
+                ("xdg-open", &[url]),
+                ("gio", &["open", url]),
+                ("sensible-browser", &[url]),
+                ("x-www-browser", &[url]),
+            ]
+        };
+        for (bin, args) in launchers {
+            if let Ok(child) = Command::new(bin)
+                .args(*args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+            {
+                drop(child);
+                return true;
+            }
+        }
+        false
+    }
 }
 
 fn main() {
+    ultradesk_rust::windows::init_dpi_awareness();
     let args = parse_args();
 
     if let Some(ref sub) = args.subcommand {
@@ -567,6 +599,7 @@ fn main() {
     let server_handle = portal.spawn(listener);
 
     let has_display = cfg!(target_os = "macos")
+        || cfg!(target_os = "windows")
         || env::var("DISPLAY").is_ok()
         || env::var("WAYLAND_DISPLAY").is_ok();
     let mut browser_fallback_needed = args.open_browser;

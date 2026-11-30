@@ -40,6 +40,7 @@ pub enum InstallTarget {
     NixOs,
     MacOsApp { arch: String },
     MacOsHomebrew,
+    WindowsZip { arch: String },
     PortableBinary { arch: String },
 }
 
@@ -171,7 +172,19 @@ impl InstallTarget {
             Self::PortableBinary { arch: arch.into() }
         }
 
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        #[cfg(target_os = "windows")]
+        {
+            let arch = if cfg!(target_arch = "aarch64") {
+                "arm64"
+            } else {
+                "x86_64"
+            };
+            Self::WindowsZip {
+                arch: arch.to_string(),
+            }
+        }
+
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
         {
             Self::PortableBinary {
                 arch: "x86_64".into(),
@@ -207,6 +220,9 @@ impl InstallTarget {
                 format!("ultradesk-rust-v{v}-{arch}-macos.dmg")
             }
             Self::MacOsHomebrew => String::new(),
+            Self::WindowsZip { arch } => {
+                format!("ultradesk-rust-v{v}-{arch}-windows.zip")
+            }
             Self::PortableBinary { arch } => {
                 format!("ultradesk-rust-v{v}-{arch}-linux.tar.gz")
             }
@@ -223,6 +239,7 @@ impl InstallTarget {
             Self::NixOs => "NixOS (Declarative / Flake)",
             Self::MacOsApp { .. } => "macOS (.dmg / .app)",
             Self::MacOsHomebrew => "macOS (Homebrew)",
+            Self::WindowsZip { .. } => "Windows (.zip)",
             Self::PortableBinary { .. } => "Portable Linux Binary (tar.gz)",
         }
     }
@@ -237,6 +254,7 @@ impl InstallTarget {
             Self::NixOs => "NixOs",
             Self::MacOsApp { .. } => "MacOsApp",
             Self::MacOsHomebrew => "MacOsHomebrew",
+            Self::WindowsZip { .. } => "WindowsZip",
             Self::PortableBinary { .. } => "PortableBinary",
         }
     }
@@ -306,6 +324,7 @@ impl InstallTarget {
                     (name.ends_with(".dmg") || name.ends_with(".app.tar.gz"))
                         && (name.contains("macos") || name.contains(arch))
                 }
+                Self::WindowsZip { arch } => name.ends_with("-windows.zip") && name.contains(arch),
                 Self::PortableBinary { arch } => {
                     name.ends_with(".tar.gz") && name.contains("linux") && name.contains(arch)
                 }
@@ -343,6 +362,7 @@ impl InstallTarget {
                 Self::FedoraRpm { .. } | Self::OpenSuseRpm { .. } => name.ends_with(".rpm"),
                 Self::ArchPkg { .. } => name.ends_with(".tar.zst"),
                 Self::MacOsApp { .. } => name.ends_with(".dmg") || name.ends_with(".app.tar.gz"),
+                Self::WindowsZip { .. } => name.ends_with(".zip") && name.contains("-windows.zip"),
                 Self::PortableBinary { .. } => {
                     name.ends_with(".tar.gz")
                         && !name.contains("macos")
@@ -489,9 +509,21 @@ pub fn resolve_private_update_cache_dir(
 }
 
 pub fn get_private_update_cache_dir() -> PathBuf {
-    let xdg = env::var("XDG_CACHE_HOME").ok();
-    let home = env::var("HOME").ok();
-    resolve_private_update_cache_dir(xdg.as_deref(), home.as_deref())
+    let xdg = env::var("XDG_CACHE_HOME")
+        .ok()
+        .filter(|v| !v.trim().is_empty());
+    let home = env::var("HOME").ok().filter(|v| !v.trim().is_empty());
+    #[cfg(target_os = "windows")]
+    let effective_xdg = if xdg.is_none() && home.is_none() {
+        env::var("LOCALAPPDATA")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+    } else {
+        xdg
+    };
+    #[cfg(not(target_os = "windows"))]
+    let effective_xdg = xdg;
+    resolve_private_update_cache_dir(effective_xdg.as_deref(), home.as_deref())
 }
 
 pub fn ensure_private_update_cache_dir() -> Result<PathBuf, String> {
@@ -1721,6 +1753,109 @@ impl UpdateEngine {
                     Ok("Run: brew upgrade ultradesk-rust".to_string())
                 }
             }
+            InstallTarget::WindowsZip { .. } => {
+                let current_exe = env::current_exe()
+                    .map_err(|e| format!("Could not determine current executable path: {}", e))?;
+                let install_dir = current_exe
+                    .parent()
+                    .ok_or_else(|| "Could not determine install directory".to_string())?;
+                let exe_name = current_exe
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .filter(|n| !n.is_empty())
+                    .unwrap_or("ultradesk-rust.exe");
+
+                let cache_dir = ensure_private_update_cache_dir()?;
+                let extract_dir = cache_dir.join(format!("extract-{}", std::process::id()));
+                let _ = fs::remove_dir_all(&extract_dir);
+                crate::profile::make_private_dir(&extract_dir)?;
+
+                let mut ps_cmd = Command::new("powershell");
+                ps_cmd
+                    .args([
+                        "-NoProfile",
+                        "-NonInteractive",
+                        "-ExecutionPolicy",
+                        "Bypass",
+                        "-Command",
+                        "Expand-Archive -LiteralPath $env:UD_ZIP_PKG -DestinationPath $env:UD_ZIP_DST -Force",
+                    ])
+                    .env("UD_ZIP_PKG", pkg_path)
+                    .env("UD_ZIP_DST", &extract_dir)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::piped());
+                crate::windows::configure_no_window(&mut ps_cmd);
+                let ps_out = ps_cmd.output().map_err(|e| {
+                    let _ = fs::remove_dir_all(&extract_dir);
+                    format!("Failed to execute PowerShell Expand-Archive: {}", e)
+                })?;
+                if !ps_out.status.success() {
+                    let _ = fs::remove_dir_all(&extract_dir);
+                    return Err(format!(
+                        "PowerShell Expand-Archive failed: {}",
+                        String::from_utf8_lossy(&ps_out.stderr).trim()
+                    ));
+                }
+
+                let staged_zip_dir = if extract_dir.join(exe_name).is_file()
+                    || extract_dir.join("ultradesk-rust.exe").is_file()
+                {
+                    extract_dir.clone()
+                } else {
+                    let found = fs::read_dir(&extract_dir).ok().and_then(|entries| {
+                        entries.flatten().find_map(|entry| {
+                            let p = entry.path();
+                            (p.is_dir()
+                                && (p.join(exe_name).is_file()
+                                    || p.join("ultradesk-rust.exe").is_file()))
+                            .then_some(p)
+                        })
+                    });
+                    match found {
+                        Some(dir) => dir,
+                        None => {
+                            let _ = fs::remove_dir_all(&extract_dir);
+                            return Err(
+                                "Extracted Windows zip archive does not contain ultradesk-rust.exe"
+                                    .to_string(),
+                            );
+                        }
+                    }
+                };
+
+                let staged_exe_name = if staged_zip_dir.join(exe_name).is_file() {
+                    exe_name
+                } else {
+                    "ultradesk-rust.exe"
+                };
+                let script_body = crate::windows::build_windows_update_cmd(
+                    std::process::id(),
+                    &staged_zip_dir,
+                    install_dir,
+                    staged_exe_name,
+                );
+                let script_path = cache_dir.join(format!("apply-update-{}.cmd", std::process::id()));
+                crate::profile::write_private_bytes(&script_path, script_body.as_bytes())?;
+
+                let mut cmd = Command::new("cmd");
+                cmd.arg("/C")
+                    .arg(&script_path)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null());
+                crate::windows::configure_no_window(&mut cmd);
+                cmd.spawn().map_err(|e| {
+                    let _ = fs::remove_file(&script_path);
+                    let _ = fs::remove_dir_all(&extract_dir);
+                    format!("Failed to launch Windows update script: {}", e)
+                })?;
+
+                Ok(format!(
+                    "Windows update staged and installer launched for {}. Restarting UltraDesk...",
+                    install_dir.display()
+                ))
+            }
             InstallTarget::NixOs => Ok(format!(
                 "Update package verified at {}. Run nix flake update or update system configuration.",
                 pkg_path.display()
@@ -1811,6 +1946,24 @@ mod tests {
             "ultradesk-rust-v1.0.6-x86_64-macos.dmg"
         );
 
+        let win_x64 = InstallTarget::WindowsZip {
+            arch: "x86_64".into(),
+        };
+        assert_eq!(
+            win_x64.match_asset_name("1.0.10"),
+            "ultradesk-rust-v1.0.10-x86_64-windows.zip"
+        );
+        assert_eq!(win_x64.display_name(), "Windows (.zip)");
+        assert_eq!(win_x64.kind_str(), "WindowsZip");
+
+        let win_arm64 = InstallTarget::WindowsZip {
+            arch: "arm64".into(),
+        };
+        assert_eq!(
+            win_arm64.match_asset_name("1.0.10"),
+            "ultradesk-rust-v1.0.10-arm64-windows.zip"
+        );
+
         let port = InstallTarget::PortableBinary {
             arch: "x86_64".into(),
         };
@@ -1858,6 +2011,33 @@ mod tests {
             fallback_matched.unwrap().name,
             "ultradesk-rust-generic-amd64.deb"
         );
+
+        let win_target = InstallTarget::WindowsZip {
+            arch: "x86_64".into(),
+        };
+        let win_assets = serde_json::json!([
+            {
+                "name": "ultradesk-rust-v1.0.10-x86_64-windows.zip",
+                "browser_download_url": "http://127.0.0.1/downloads/win.zip",
+                "size": 4096
+            }
+        ]);
+        let win_exact = win_target
+            .find_matching_asset(win_assets.as_array().unwrap(), "1.0.10")
+            .unwrap();
+        assert_eq!(win_exact.name, "ultradesk-rust-v1.0.10-x86_64-windows.zip");
+
+        let win_fallback_assets = serde_json::json!([
+            {
+                "name": "ultradesk-rust-portable-windows.zip",
+                "browser_download_url": "http://127.0.0.1/downloads/win-portable.zip",
+                "size": 4096
+            }
+        ]);
+        let win_fallback = win_target
+            .find_matching_asset(win_fallback_assets.as_array().unwrap(), "1.0.10")
+            .unwrap();
+        assert_eq!(win_fallback.name, "ultradesk-rust-portable-windows.zip");
     }
 
     #[test]

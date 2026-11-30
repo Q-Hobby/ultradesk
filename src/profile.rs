@@ -41,17 +41,32 @@ pub struct ProfileManager {
 
 impl ProfileManager {
     pub fn from_xdg() -> Result<Self, String> {
-        let base = match std::env::var("XDG_CONFIG_HOME")
-            .ok()
-            .filter(|v| !v.trim().is_empty())
-        {
-            Some(x) => PathBuf::from(x),
-            None => {
-                let home = std::env::var("HOME")
-                    .ok()
-                    .filter(|v| !v.trim().is_empty())
+        let non_empty_env = |key: &str| -> Option<PathBuf> {
+            std::env::var(key)
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+                .map(PathBuf::from)
+        };
+        let base = if let Some(x) = non_empty_env("XDG_CONFIG_HOME") {
+            x
+        } else {
+            #[cfg(target_os = "windows")]
+            {
+                if let Some(appdata) = non_empty_env("APPDATA") {
+                    appdata
+                } else if let Some(userprofile) = non_empty_env("USERPROFILE") {
+                    userprofile.join(".config")
+                } else if let Some(home) = non_empty_env("HOME") {
+                    home.join(".config")
+                } else {
+                    return Err("HOME environment variable is not set or empty".to_string());
+                }
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                let home = non_empty_env("HOME")
                     .ok_or_else(|| "HOME environment variable is not set or empty".to_string())?;
-                PathBuf::from(home).join(".config")
+                home.join(".config")
             }
         };
         let new_dir = base.join("ultradesk-rust");
@@ -288,44 +303,77 @@ pub fn normalize_display_name(name: &str) -> String {
 }
 
 pub fn discover_hardware_mac(_local_ip: Option<Ipv4Addr>) -> Option<String> {
-    if let Ok(entries) = fs::read_dir("/sys/class/net") {
-        let route = fs::read_to_string("/proc/net/route").unwrap_or_default();
-        let default_if = route.lines().skip(1).find_map(|l| {
-            let f: Vec<&str> = l.split_whitespace().collect();
-            (f.len() > 2 && f[1] == "00000000").then(|| f[0].to_string())
-        });
-
-        let mut names: Vec<String> = entries
-            .filter_map(|e| e.ok()?.file_name().into_string().ok())
-            .filter(|n| n != "lo")
-            .collect();
-        names.sort();
-
-        if let Some(d) = default_if {
-            names.retain(|n| *n != d);
-            names.insert(0, d);
+    #[cfg(target_os = "windows")]
+    {
+        let mut getmac_cmd = std::process::Command::new("getmac");
+        getmac_cmd.args(["/fo", "csv", "/nh"]);
+        crate::windows::configure_no_window(&mut getmac_cmd);
+        if let Ok(out) = getmac_cmd.output() {
+            if out.status.success() {
+                if let Some(mac) =
+                    crate::windows::parse_windows_mac_output(&String::from_utf8_lossy(&out.stdout))
+                {
+                    return Some(mac);
+                }
+            }
         }
-
-        if let Some(mac) = names.iter().find_map(|n| {
-            let path = format!("/sys/class/net/{n}/address");
-            normalize_mac(&fs::read_to_string(path).ok()?)
-        }) {
-            return Some(mac);
+        let mut ipconfig_cmd = std::process::Command::new("ipconfig");
+        ipconfig_cmd.arg("/all");
+        crate::windows::configure_no_window(&mut ipconfig_cmd);
+        if let Ok(out) = ipconfig_cmd.output() {
+            if out.status.success() {
+                if let Some(mac) =
+                    crate::windows::parse_windows_mac_output(&String::from_utf8_lossy(&out.stdout))
+                {
+                    return Some(mac);
+                }
+            }
         }
+        None
     }
 
-    for prog in ["ifconfig", "/sbin/ifconfig"] {
-        for args in [&["en0"][..], &["en1"][..], &[][..]] {
-            if let Ok(out) = std::process::Command::new(prog).args(args).output() {
-                if out.status.success() {
-                    if let Some(mac) = parse_ifconfig_mac(&String::from_utf8_lossy(&out.stdout)) {
-                        return Some(mac);
+    #[cfg(not(target_os = "windows"))]
+    {
+        if let Ok(entries) = fs::read_dir("/sys/class/net") {
+            let route = fs::read_to_string("/proc/net/route").unwrap_or_default();
+            let default_if = route.lines().skip(1).find_map(|l| {
+                let f: Vec<&str> = l.split_whitespace().collect();
+                (f.len() > 2 && f[1] == "00000000").then(|| f[0].to_string())
+            });
+
+            let mut names: Vec<String> = entries
+                .filter_map(|e| e.ok()?.file_name().into_string().ok())
+                .filter(|n| n != "lo")
+                .collect();
+            names.sort();
+
+            if let Some(d) = default_if {
+                names.retain(|n| *n != d);
+                names.insert(0, d);
+            }
+
+            if let Some(mac) = names.iter().find_map(|n| {
+                let path = format!("/sys/class/net/{n}/address");
+                normalize_mac(&fs::read_to_string(path).ok()?)
+            }) {
+                return Some(mac);
+            }
+        }
+
+        for prog in ["ifconfig", "/sbin/ifconfig"] {
+            for args in [&["en0"][..], &["en1"][..], &[][..]] {
+                if let Ok(out) = std::process::Command::new(prog).args(args).output() {
+                    if out.status.success() {
+                        if let Some(mac) = parse_ifconfig_mac(&String::from_utf8_lossy(&out.stdout))
+                        {
+                            return Some(mac);
+                        }
                     }
                 }
             }
         }
+        None
     }
-    None
 }
 
 pub fn parse_ifconfig_mac(ifconfig_text: &str) -> Option<String> {
@@ -472,9 +520,15 @@ impl StoredProfile {
 }
 
 pub fn default_computer_name() -> String {
-    let env_name = std::env::var("ULTRADESK_NAME")
-        .or_else(|_| std::env::var("ULTRAVIEWER_NAME"))
-        .or_else(|_| std::env::var("LINUXVIEWER_NAME"))
+    let env_name = ["ULTRADESK_NAME", "ULTRAVIEWER_NAME", "LINUXVIEWER_NAME"]
+        .into_iter()
+        .find_map(|k| std::env::var(k).ok().filter(|v| !v.trim().is_empty()))
+        .or_else(|| {
+            cfg!(target_os = "windows")
+                .then(|| std::env::var("COMPUTERNAME").ok())
+                .flatten()
+                .filter(|v| !v.trim().is_empty())
+        })
         .unwrap_or_default();
     normalize_display_name(&env_name)
 }
@@ -663,6 +717,13 @@ pub fn generate_ephemeral_temp_password() -> String {
 }
 
 fn random_bytes(n: usize) -> Vec<u8> {
+    #[cfg(target_os = "windows")]
+    {
+        let mut b = vec![0u8; n];
+        if crate::windows::fill_os_random(&mut b) {
+            return b;
+        }
+    }
     if let Ok(mut f) = fs::File::open("/dev/urandom") {
         use std::io::Read;
         let mut b = vec![0u8; n];
@@ -810,8 +871,17 @@ mod tests {
     fn test_from_xdg_rejects_empty_home() {
         let prev_xdg = std::env::var_os("XDG_CONFIG_HOME");
         let prev_home = std::env::var_os("HOME");
+        #[cfg(target_os = "windows")]
+        let prev_appdata = std::env::var_os("APPDATA");
+        #[cfg(target_os = "windows")]
+        let prev_userprofile = std::env::var_os("USERPROFILE");
 
         std::env::remove_var("XDG_CONFIG_HOME");
+        #[cfg(target_os = "windows")]
+        {
+            std::env::remove_var("APPDATA");
+            std::env::remove_var("USERPROFILE");
+        }
         std::env::set_var("HOME", "");
         let res = ProfileManager::from_xdg();
         assert!(res.is_err());
@@ -827,6 +897,17 @@ mod tests {
         match prev_home {
             Some(v) => std::env::set_var("HOME", v),
             None => std::env::remove_var("HOME"),
+        }
+        #[cfg(target_os = "windows")]
+        {
+            match prev_appdata {
+                Some(v) => std::env::set_var("APPDATA", v),
+                None => std::env::remove_var("APPDATA"),
+            }
+            match prev_userprofile {
+                Some(v) => std::env::set_var("USERPROFILE", v),
+                None => std::env::remove_var("USERPROFILE"),
+            }
         }
     }
 

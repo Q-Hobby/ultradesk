@@ -55,6 +55,27 @@ jobs:
       - name: Run tests
         run: cargo test --release
 
+  build-windows:
+    name: Build and test (windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+
+      - name: Ensure rustfmt and clippy
+        run: rustup component add rustfmt clippy
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Build release
+        run: cargo build --release --locked
+
+      - name: Run tests
+        run: cargo test --release
+
   web-lint:
     name: Web UI lint and typecheck
     runs-on: ubuntu-latest

@@ -3,7 +3,9 @@ use crate::protocol::{
     encode_senddata_string, parse_command_fields,
 };
 use serde::{Deserialize, Serialize};
+#[cfg(not(target_os = "windows"))]
 use std::io::Write;
+#[cfg(not(target_os = "windows"))]
 use std::process::{Command, Stdio};
 
 pub const PACKET_CLIPBOARD_SHORT: u8 = 5;
@@ -223,6 +225,7 @@ fn parse_legacy_clipboard_str(text: &str) -> Option<ClipboardMessage> {
     None
 }
 
+#[cfg(not(target_os = "windows"))]
 fn run_clipboard_write(bin: &str, args: &[&str], text: &str) -> bool {
     if let Ok(mut child) = Command::new(bin)
         .args(args)
@@ -251,6 +254,7 @@ pub fn clipboard_text_eq(a: &str, b: &str) -> bool {
 }
 
 const GTK_CLIPBOARD_SET_PY: &str = "import sys, gi; gi.require_version('Gtk', '3.0'); gi.require_version('Gdk', '3.0'); from gi.repository import Gtk, Gdk; Gtk.init_check(); c = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD); t = sys.stdin.read(); c.set_text(t, -1); c.store()";
+#[cfg(not(target_os = "windows"))]
 const GTK_CLIPBOARD_GET_PY: &str = "import sys, gi; gi.require_version('Gtk', '3.0'); gi.require_version('Gdk', '3.0'); from gi.repository import Gtk, Gdk; Gtk.init_check(); c = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD); t = c.wait_for_text(); sys.stdout.write(t if t is not None else '')";
 
 pub fn is_system_clipboard_disabled() -> bool {
@@ -301,6 +305,7 @@ pub fn select_linux_clipboard_write_backends(
 
 fn has_graphical_display() -> bool {
     cfg!(target_os = "macos")
+        || cfg!(target_os = "windows")
         || std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
         || std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty())
 }
@@ -309,78 +314,92 @@ pub fn set_linux_system_clipboard(text: &str) -> bool {
     if is_system_clipboard_disabled() || !has_graphical_display() {
         return false;
     }
-    if cfg!(target_os = "macos") {
-        return run_clipboard_write("pbcopy", &[], text);
+    #[cfg(target_os = "windows")]
+    {
+        crate::windows::set_clipboard_text(text)
     }
-    let has_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
-    let has_x11 = std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty());
-    for (bin, args) in select_linux_clipboard_write_backends(has_wayland, has_x11) {
-        if run_clipboard_write(bin, args, text) {
-            return true;
+    #[cfg(not(target_os = "windows"))]
+    {
+        if cfg!(target_os = "macos") {
+            return run_clipboard_write("pbcopy", &[], text);
         }
+        let has_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
+        let has_x11 = std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty());
+        for (bin, args) in select_linux_clipboard_write_backends(has_wayland, has_x11) {
+            if run_clipboard_write(bin, args, text) {
+                return true;
+            }
+        }
+        false
     }
-    false
 }
 
 pub fn get_linux_system_clipboard() -> Option<String> {
     if is_system_clipboard_disabled() || !has_graphical_display() {
         return None;
     }
-    if cfg!(target_os = "macos") {
-        let output = Command::new("pbpaste").output().ok()?;
-        if output.status.success() {
-            return Some(String::from_utf8_lossy(&output.stdout).to_string());
-        }
-        return None;
+    #[cfg(target_os = "windows")]
+    {
+        crate::windows::get_clipboard_text()
     }
-    if std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty()) {
-        if let Ok(list_out) = Command::new("wl-paste").arg("--list-types").output() {
-            if list_out.status.success() {
-                let types_str = String::from_utf8_lossy(&list_out.stdout);
-                let Some(mime) = select_wayland_paste_mime_type(&types_str) else {
-                    return Some(String::new());
-                };
-                if let Ok(paste_out) = Command::new("wl-paste")
-                    .args(["--no-newline", "--type", mime])
-                    .output()
-                {
-                    if paste_out.status.success() {
-                        return Some(String::from_utf8_lossy(&paste_out.stdout).to_string());
-                    }
-                }
-                return Some(String::new());
-            }
-            let stderr_str = String::from_utf8_lossy(&list_out.stderr);
-            if stderr_str.contains("Nothing is copied") {
-                return Some(String::new());
-            }
-        }
-    }
-    let candidates: &[(&str, &[&str])] = &[
-        (
-            "xclip",
-            &["-selection", "clipboard", "-t", "UTF8_STRING", "-o"],
-        ),
-        ("xclip", &["-selection", "clipboard", "-o"]),
-        ("xsel", &["--clipboard", "--output"]),
-        ("python3", &["-c", GTK_CLIPBOARD_GET_PY]),
-    ];
-    let mut saw_empty_success = false;
-    for (bin, args) in candidates {
-        if let Ok(output) = Command::new(bin).args(*args).output() {
+    #[cfg(not(target_os = "windows"))]
+    {
+        if cfg!(target_os = "macos") {
+            let output = Command::new("pbpaste").output().ok()?;
             if output.status.success() {
-                let s = String::from_utf8_lossy(&output.stdout).to_string();
-                if !s.is_empty() {
-                    return Some(s);
+                return Some(String::from_utf8_lossy(&output.stdout).to_string());
+            }
+            return None;
+        }
+        if std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty()) {
+            if let Ok(list_out) = Command::new("wl-paste").arg("--list-types").output() {
+                if list_out.status.success() {
+                    let types_str = String::from_utf8_lossy(&list_out.stdout);
+                    let Some(mime) = select_wayland_paste_mime_type(&types_str) else {
+                        return Some(String::new());
+                    };
+                    if let Ok(paste_out) = Command::new("wl-paste")
+                        .args(["--no-newline", "--type", mime])
+                        .output()
+                    {
+                        if paste_out.status.success() {
+                            return Some(String::from_utf8_lossy(&paste_out.stdout).to_string());
+                        }
+                    }
+                    return Some(String::new());
                 }
-                saw_empty_success = true;
+                let stderr_str = String::from_utf8_lossy(&list_out.stderr);
+                if stderr_str.contains("Nothing is copied") {
+                    return Some(String::new());
+                }
             }
         }
+        let candidates: &[(&str, &[&str])] = &[
+            (
+                "xclip",
+                &["-selection", "clipboard", "-t", "UTF8_STRING", "-o"],
+            ),
+            ("xclip", &["-selection", "clipboard", "-o"]),
+            ("xsel", &["--clipboard", "--output"]),
+            ("python3", &["-c", GTK_CLIPBOARD_GET_PY]),
+        ];
+        let mut saw_empty_success = false;
+        for (bin, args) in candidates {
+            if let Ok(output) = Command::new(bin).args(*args).output() {
+                if output.status.success() {
+                    let s = String::from_utf8_lossy(&output.stdout).to_string();
+                    if !s.is_empty() {
+                        return Some(s);
+                    }
+                    saw_empty_success = true;
+                }
+            }
+        }
+        if saw_empty_success {
+            return Some(String::new());
+        }
+        None
     }
-    if saw_empty_success {
-        return Some(String::new());
-    }
-    None
 }
 
 #[cfg(test)]
