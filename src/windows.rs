@@ -414,7 +414,7 @@ mod win32 {
     #[link(name = "kernel32")]
     extern "system" {
         fn GetModuleHandleW(lp_module_name: *const u16) -> *mut c_void;
-        fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const u8) -> FarProc;
+        fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const std::ffi::c_char) -> FarProc;
         fn GlobalAlloc(u_flags: u32, dw_bytes: usize) -> *mut c_void;
         fn GlobalLock(h_mem: *mut c_void) -> *mut c_void;
         fn GlobalUnlock(h_mem: *mut c_void) -> i32;
@@ -496,7 +496,7 @@ mod win32 {
             let hmod = GetModuleHandleW(user32_name.as_ptr());
             if !hmod.is_null() {
                 if let Some(proc_fn) =
-                    GetProcAddress(hmod, b"SetProcessDpiAwarenessContext\0".as_ptr())
+                    GetProcAddress(hmod, c"SetProcessDpiAwarenessContext".as_ptr())
                 {
                     let set_ctx = std::mem::transmute::<
                         unsafe extern "system" fn() -> isize,
