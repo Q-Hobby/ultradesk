@@ -1,5 +1,6 @@
-ultradesk-rust (1.1.1-1) unstable; urgency=medium
+ultradesk-rust (1.2.0-1) unstable; urgency=medium
 
+  * Add Windows MSI installer, auto-reconnect on drop, background system tray mode, and focused Windows key capture
   * Hide popup console window on Windows GUI launch while preserving CLI and MCP stdio
   * Add native Windows support, adaptive tile encoding, frame pipelining, and hybrid H.264/WebCodecs streaming
   * Fix full-screen modal JPEG atlas strip rendering and Rust 1.100 Clippy compatibility
@@ -16,4 +17,4 @@ ultradesk-rust (1.1.1-1) unstable; urgency=medium
   * Support screen streaming, remote input, audio, clipboard sync, and file transfer
   * Add bilingual VI/EN portal and collapsible session toolbar
 
- -- Hieu Doan <dtrunghieu96@gmail.com>  Mon, 30 Nov 2026 15:21:01 +0700
+ -- Hieu Doan <dtrunghieu96@gmail.com>  Tue, 01 Dec 2026 16:21:25 +0700

@@ -1,5 +1,5 @@
 pkgname=ultradesk-rust
-pkgver=1.1.1
+pkgver=1.2.0
 pkgrel=1
 pkgdesc="Remote desktop controller and host for Linux (Rust Edition)"
 arch=('x86_64')

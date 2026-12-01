@@ -1,6 +1,6 @@
-## UltraDesk (Rust Edition) v1.1.1
+## UltraDesk (Rust Edition) v1.2.0
 
-Release **v1.1.1** of **UltraDesk (Rust Edition)** (`ultradesk-rust`) — Hide popup console window on Windows GUI launch while preserving CLI and MCP stdio.
+Release **v1.2.0** of **UltraDesk (Rust Edition)** (`ultradesk-rust`) — Add Windows MSI installer, auto-reconnect on drop, background system tray mode, and focused Windows key capture.
 
 ---
 
