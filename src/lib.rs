@@ -1234,6 +1234,10 @@ mod tests {
             ToolbarAction::SetToolbarCollapsed(false),
             ToolbarAction::ToggleFullscreen,
             ToolbarAction::CopyHostId,
+            ToolbarAction::ShowWindow,
+            ToolbarAction::HideToTray,
+            ToolbarAction::SetMinimizeToTray(true),
+            ToolbarAction::SetMinimizeToTray(false),
             ToolbarAction::QuitApplication,
             ToolbarAction::Input(crate::input::InputEvent::default()),
         ];

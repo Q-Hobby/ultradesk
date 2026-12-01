@@ -31,6 +31,7 @@ export class UltraDeskStore {
   readonly themeMode = signal<ThemeMode>('auto-time');
   readonly activeTheme = signal<ThemePalette>('onedark');
   readonly pillCollapsed = signal<boolean>(false);
+  readonly minimizeToTray = signal<boolean>(true);
 
   readonly notice = signal<NoticeBanner | null>(null);
   readonly copyConfirmed = signal<boolean>(false);
@@ -69,6 +70,12 @@ export class UltraDeskStore {
     const snap = this.snapshot();
     if (!snap) {
       return translate(lang, 'nav_connect');
+    }
+    if (snap.reconnecting) {
+      return translate(lang, 'status_reconnecting', {
+        attempt: snap.reconnect_attempt,
+        max: snap.reconnect_max_attempts,
+      });
     }
     const base =
       snap.state === 'connected'

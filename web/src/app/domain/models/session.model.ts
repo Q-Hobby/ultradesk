@@ -88,6 +88,10 @@ export interface SessionSnapshot {
   readonly saved_theme: string;
   readonly saved_language: string;
   readonly saved_toolbar_collapsed: boolean;
+  readonly saved_minimize_to_tray: boolean;
+  readonly reconnecting: boolean;
+  readonly reconnect_attempt: number;
+  readonly reconnect_max_attempts: number;
   readonly e2e_enabled: boolean;
   readonly e2e_fingerprint: string;
   readonly e2e_cipher: string;

@@ -189,6 +189,8 @@ struct PreferencesRequest {
     language: Option<String>,
     #[serde(default)]
     toolbar_collapsed: Option<bool>,
+    #[serde(default)]
+    minimize_to_tray: Option<bool>,
 }
 
 pub const MAX_HTTP_LINE_BYTES: usize = 8 * 1024;
@@ -1182,6 +1184,7 @@ pub(crate) fn handle_http_client_with_options(
                         "theme": snap.saved_theme,
                         "language": snap.saved_language,
                         "toolbar_collapsed": snap.saved_toolbar_collapsed,
+                        "minimize_to_tray": snap.saved_minimize_to_tray,
                     }),
                     keep_alive,
                 )
@@ -1226,6 +1229,7 @@ pub(crate) fn handle_http_client_with_options(
                     req.theme.as_deref(),
                     req.language.as_deref(),
                     req.toolbar_collapsed,
+                    req.minimize_to_tray,
                 ) {
                     Ok(()) => write_json_response(
                         &mut stream,

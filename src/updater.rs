@@ -40,8 +40,18 @@ pub enum InstallTarget {
     NixOs,
     MacOsApp { arch: String },
     MacOsHomebrew,
+    WindowsMsi { arch: String },
     WindowsZip { arch: String },
     PortableBinary { arch: String },
+}
+
+pub fn is_windows_msi_install_path(path: &Path) -> bool {
+    let normalized = path
+        .to_string_lossy()
+        .replace('/', "\\")
+        .to_ascii_lowercase();
+    normalized.contains("\\program files\\ultradesk\\")
+        || normalized.contains("\\program files (x86)\\ultradesk\\")
 }
 
 impl InstallTarget {
@@ -179,6 +189,13 @@ impl InstallTarget {
             } else {
                 "x86_64"
             };
+            if let Ok(exe) = env::current_exe() {
+                if is_windows_msi_install_path(&exe) {
+                    return Self::WindowsMsi {
+                        arch: arch.to_string(),
+                    };
+                }
+            }
             Self::WindowsZip {
                 arch: arch.to_string(),
             }
@@ -220,6 +237,9 @@ impl InstallTarget {
                 format!("ultradesk-rust-v{v}-{arch}-macos.dmg")
             }
             Self::MacOsHomebrew => String::new(),
+            Self::WindowsMsi { arch } => {
+                format!("ultradesk-rust-v{v}-{arch}-windows.msi")
+            }
             Self::WindowsZip { arch } => {
                 format!("ultradesk-rust-v{v}-{arch}-windows.zip")
             }
@@ -239,6 +259,7 @@ impl InstallTarget {
             Self::NixOs => "NixOS (Declarative / Flake)",
             Self::MacOsApp { .. } => "macOS (.dmg / .app)",
             Self::MacOsHomebrew => "macOS (Homebrew)",
+            Self::WindowsMsi { .. } => "Windows Installer (.msi)",
             Self::WindowsZip { .. } => "Windows (.zip)",
             Self::PortableBinary { .. } => "Portable Linux Binary (tar.gz)",
         }
@@ -254,6 +275,7 @@ impl InstallTarget {
             Self::NixOs => "NixOs",
             Self::MacOsApp { .. } => "MacOsApp",
             Self::MacOsHomebrew => "MacOsHomebrew",
+            Self::WindowsMsi { .. } => "WindowsMsi",
             Self::WindowsZip { .. } => "WindowsZip",
             Self::PortableBinary { .. } => "PortableBinary",
         }
@@ -324,6 +346,7 @@ impl InstallTarget {
                     (name.ends_with(".dmg") || name.ends_with(".app.tar.gz"))
                         && (name.contains("macos") || name.contains(arch))
                 }
+                Self::WindowsMsi { arch } => name.ends_with("-windows.msi") && name.contains(arch),
                 Self::WindowsZip { arch } => name.ends_with("-windows.zip") && name.contains(arch),
                 Self::PortableBinary { arch } => {
                     name.ends_with(".tar.gz") && name.contains("linux") && name.contains(arch)
@@ -362,6 +385,7 @@ impl InstallTarget {
                 Self::FedoraRpm { .. } | Self::OpenSuseRpm { .. } => name.ends_with(".rpm"),
                 Self::ArchPkg { .. } => name.ends_with(".tar.zst"),
                 Self::MacOsApp { .. } => name.ends_with(".dmg") || name.ends_with(".app.tar.gz"),
+                Self::WindowsMsi { .. } => name.ends_with(".msi") && name.contains("-windows.msi"),
                 Self::WindowsZip { .. } => name.ends_with(".zip") && name.contains("-windows.zip"),
                 Self::PortableBinary { .. } => {
                     name.ends_with(".tar.gz")
@@ -1760,6 +1784,32 @@ impl UpdateEngine {
                     Ok("Run: brew upgrade ultradesk-rust".to_string())
                 }
             }
+            InstallTarget::WindowsMsi { .. } => {
+                let is_msi = pkg_path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.eq_ignore_ascii_case("msi"))
+                    .unwrap_or(false);
+                if !is_msi {
+                    return Err(format!(
+                        "Refusing MSI install: staged package '{}' does not end with .msi",
+                        pkg_path.display()
+                    ));
+                }
+                let mut cmd = Command::new("msiexec");
+                cmd.arg("/i")
+                    .arg(pkg_path)
+                    .arg("/qb")
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null());
+                cmd.spawn()
+                    .map_err(|e| format!("Failed to launch Windows MSI installer: {}", e))?;
+                Ok(format!(
+                    "Windows MSI installer launched for {}. Follow the installer prompt to complete the upgrade.",
+                    pkg_path.display()
+                ))
+            }
             InstallTarget::WindowsZip { .. } => {
                 let current_exe = env::current_exe()
                     .map_err(|e| format!("Could not determine current executable path: {}", e))?;
@@ -1971,6 +2021,34 @@ mod tests {
             "ultradesk-rust-v1.0.10-arm64-windows.zip"
         );
 
+        let win_msi_x64 = InstallTarget::WindowsMsi {
+            arch: "x86_64".into(),
+        };
+        assert_eq!(
+            win_msi_x64.match_asset_name("1.1.2"),
+            "ultradesk-rust-v1.1.2-x86_64-windows.msi"
+        );
+        assert_eq!(win_msi_x64.display_name(), "Windows Installer (.msi)");
+        assert_eq!(win_msi_x64.kind_str(), "WindowsMsi");
+
+        let win_msi_arm64 = InstallTarget::WindowsMsi {
+            arch: "arm64".into(),
+        };
+        assert_eq!(
+            win_msi_arm64.match_asset_name("1.1.2"),
+            "ultradesk-rust-v1.1.2-arm64-windows.msi"
+        );
+
+        assert!(is_windows_msi_install_path(Path::new(
+            r"C:\Program Files\UltraDesk\ultradesk-rust.exe"
+        )));
+        assert!(is_windows_msi_install_path(Path::new(
+            r"C:\Program Files (x86)\UltraDesk\ultradesk-rust.exe"
+        )));
+        assert!(!is_windows_msi_install_path(Path::new(
+            r"C:\Users\Alice\Downloads\UltraDesk\ultradesk-rust.exe"
+        )));
+
         let port = InstallTarget::PortableBinary {
             arch: "x86_64".into(),
         };
@@ -2045,6 +2123,29 @@ mod tests {
             .find_matching_asset(win_fallback_assets.as_array().unwrap(), "1.0.10")
             .unwrap();
         assert_eq!(win_fallback.name, "ultradesk-rust-portable-windows.zip");
+
+        let win_msi_target = InstallTarget::WindowsMsi {
+            arch: "x86_64".into(),
+        };
+        let win_msi_assets = serde_json::json!([
+            {
+                "name": "ultradesk-rust-v1.1.2-x86_64-windows.zip",
+                "browser_download_url": "http://127.0.0.1/downloads/win.zip",
+                "size": 4096
+            },
+            {
+                "name": "ultradesk-rust-v1.1.2-x86_64-windows.msi",
+                "browser_download_url": "http://127.0.0.1/downloads/win.msi",
+                "size": 8192
+            }
+        ]);
+        let win_msi_exact = win_msi_target
+            .find_matching_asset(win_msi_assets.as_array().unwrap(), "1.1.2")
+            .unwrap();
+        assert_eq!(
+            win_msi_exact.name,
+            "ultradesk-rust-v1.1.2-x86_64-windows.msi"
+        );
     }
 
     #[test]

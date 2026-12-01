@@ -516,16 +516,30 @@ jobs:
         if: matrix.arch == 'x86_64'
         run: cargo test --release --target x86_64-pc-windows-msvc
 
+      - name: Install WiX Toolset CLI
+        shell: pwsh
+        run: |
+          if (-not (Get-Command wix -ErrorAction SilentlyContinue)) {
+            dotnet tool install --global wix --version 5.0.2
+          }
+
       - name: Package Windows zip archive (${{ matrix.arch }})
         env:
           REF_NAME: ${{ github.ref_name }}
         run: pwsh -File packaging/windows/package-windows.ps1 -Target "${{ matrix.target }}" -Arch "${{ matrix.arch }}" -Version "${env:REF_NAME}"
 
+      - name: Package Windows MSI installer (${{ matrix.arch }})
+        env:
+          REF_NAME: ${{ github.ref_name }}
+        run: pwsh -File packaging/windows/package-windows-msi.ps1 -Target "${{ matrix.target }}" -Arch "${{ matrix.arch }}" -Version "${env:REF_NAME}"
+
       - name: Upload Windows artifact (${{ matrix.arch }})
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: windows-${{ matrix.arch }}
-          path: ultradesk-rust-*-${{ matrix.arch }}-windows.zip
+          path: |
+            ultradesk-rust-*-${{ matrix.arch }}-windows.zip
+            ultradesk-rust-*-${{ matrix.arch }}-windows.msi
           retention-days: 1
 
   release:
@@ -574,6 +588,7 @@ jobs:
             artifacts/macos-*/**/*.dmg
             artifacts/macos-*/**/*.app.tar.gz
             artifacts/windows-*/**/*.zip
+            artifacts/windows-*/**/*.msi
             artifacts/SHA256SUMS.txt
           generate_release_notes: true
           draft: false

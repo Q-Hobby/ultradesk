@@ -84,6 +84,19 @@ open /Applications/UltraDesk.app
 
 ### 2. Windows (`x86_64` & `arm64`)
 
+#### Option A: Install via `.msi` installer (Recommended)
+
+1. Download the `.msi` installer for your CPU architecture from [GitHub Releases](https://github.com/dtrh95/ultradesk/releases):
+   - **64-bit Intel/AMD (`x86_64`)**: `ultradesk-rust-v1.1.1-x86_64-windows.msi`
+   - **Windows on ARM (`arm64`)**: `ultradesk-rust-v1.1.1-arm64-windows.msi`
+2. Double-click the `.msi` file or install silently via `msiexec`:
+
+```powershell
+msiexec /i .\ultradesk-rust-v1.1.1-x86_64-windows.msi /qb
+```
+
+#### Option B: Portable `.zip` archive
+
 1. Download the `.zip` archive for your CPU architecture from [GitHub Releases](https://github.com/dtrh95/ultradesk/releases):
    - **64-bit Intel/AMD (`x86_64`)**: `ultradesk-rust-v1.1.1-x86_64-windows.zip`
    - **Windows on ARM (`arm64`)**: `ultradesk-rust-v1.1.1-arm64-windows.zip`

@@ -1,6 +1,167 @@
 use crate::screen::rgb888_to_rgb555;
 use std::path::Path;
 
+pub const VK_LWIN: u32 = 0x5B;
+pub const VK_RWIN: u32 = 0x5C;
+
+fn is_modifier_vk(vk_code: u32) -> bool {
+    matches!(vk_code, 0x10..=0x12 | 0xA0..=0xA5 | VK_LWIN | VK_RWIN)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WinKeyAction {
+    PassThrough,
+    SwallowOnly,
+    SwallowAndForward { vk: i32, down: bool },
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct WinKeyHookMachine {
+    lwin_swallowed: bool,
+    rwin_swallowed: bool,
+    held_combo_keys: Vec<u32>,
+}
+
+impl WinKeyHookMachine {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn has_active_capture(&self) -> bool {
+        self.lwin_swallowed || self.rwin_swallowed || !self.held_combo_keys.is_empty()
+    }
+
+    pub fn on_key_event(
+        &mut self,
+        vk_code: u32,
+        down: bool,
+        injected: bool,
+        app_focused: bool,
+        session_connected: bool,
+    ) -> WinKeyAction {
+        if injected {
+            return WinKeyAction::PassThrough;
+        }
+        if vk_code == VK_LWIN || vk_code == VK_RWIN {
+            let slot = if vk_code == VK_LWIN {
+                &mut self.lwin_swallowed
+            } else {
+                &mut self.rwin_swallowed
+            };
+            return if down {
+                if !app_focused {
+                    WinKeyAction::PassThrough
+                } else if *slot {
+                    WinKeyAction::SwallowOnly
+                } else {
+                    *slot = true;
+                    if session_connected {
+                        WinKeyAction::SwallowAndForward {
+                            vk: vk_code as i32,
+                            down: true,
+                        }
+                    } else {
+                        WinKeyAction::SwallowOnly
+                    }
+                }
+            } else if *slot {
+                *slot = false;
+                if session_connected {
+                    WinKeyAction::SwallowAndForward {
+                        vk: vk_code as i32,
+                        down: false,
+                    }
+                } else {
+                    WinKeyAction::SwallowOnly
+                }
+            } else {
+                WinKeyAction::PassThrough
+            };
+        }
+
+        if down {
+            if !(self.lwin_swallowed || self.rwin_swallowed) {
+                return WinKeyAction::PassThrough;
+            }
+            if vk_code > 255 {
+                return WinKeyAction::SwallowOnly;
+            }
+            if self.held_combo_keys.contains(&vk_code) {
+                if is_modifier_vk(vk_code) {
+                    return WinKeyAction::SwallowOnly;
+                }
+            } else {
+                self.held_combo_keys.push(vk_code);
+            }
+            if session_connected {
+                WinKeyAction::SwallowAndForward {
+                    vk: vk_code as i32,
+                    down: true,
+                }
+            } else {
+                WinKeyAction::SwallowOnly
+            }
+        } else if let Some(pos) = self.held_combo_keys.iter().position(|&k| k == vk_code) {
+            self.held_combo_keys.remove(pos);
+            if session_connected {
+                WinKeyAction::SwallowAndForward {
+                    vk: vk_code as i32,
+                    down: false,
+                }
+            } else {
+                WinKeyAction::SwallowOnly
+            }
+        } else {
+            WinKeyAction::PassThrough
+        }
+    }
+
+    pub fn on_focus_lost(&mut self) -> Vec<i32> {
+        let mut released = Vec::new();
+        for vk in std::mem::take(&mut self.held_combo_keys).into_iter().rev() {
+            released.push(vk as i32);
+        }
+        if self.rwin_swallowed {
+            self.rwin_swallowed = false;
+            released.push(VK_RWIN as i32);
+        }
+        if self.lwin_swallowed {
+            self.lwin_swallowed = false;
+            released.push(VK_LWIN as i32);
+        }
+        released
+    }
+}
+
+pub fn format_hook_event_line(vk: i32, down: bool, system: bool) -> String {
+    format!("K {} {} {}\n", vk, u8::from(down), u8::from(system))
+}
+
+pub fn parse_hook_event_line(line: &str) -> Option<(i32, bool, bool)> {
+    let mut parts = line.split_whitespace();
+    if parts.next()? != "K" {
+        return None;
+    }
+    let vk: i32 = parts.next()?.parse().ok()?;
+    if !(0..=255).contains(&vk) {
+        return None;
+    }
+    let down = match parts.next()? {
+        "1" => true,
+        "0" => false,
+        _ => return None,
+    };
+    let system = match parts.next()? {
+        "1" => true,
+        "0" => false,
+        _ => return None,
+    };
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((vk, down, system))
+}
+
 pub fn bgra_top_down_to_rgb555(
     bgra: &[u8],
     width: u32,
@@ -226,6 +387,27 @@ pub fn init_dpi_awareness() {}
 #[cfg(not(target_os = "windows"))]
 pub fn attach_parent_console() {}
 
+#[cfg(not(target_os = "windows"))]
+pub struct WindowsKeyCaptureHook;
+
+#[cfg(not(target_os = "windows"))]
+impl WindowsKeyCaptureHook {
+    pub fn install(_target_hwnd: isize, _session: crate::session::ControlSession) -> Option<Self> {
+        None
+    }
+
+    pub fn promote_to_front(&self) {}
+
+    pub fn on_focus_lost(&self) {}
+
+    pub fn release_all_held(&self) {}
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn run_win_key_hook_helper(_target_hwnd: isize, _parent_pid: u32) -> i32 {
+    1
+}
+
 pub fn configure_no_window(cmd: &mut std::process::Command) {
     #[cfg(target_os = "windows")]
     {
@@ -295,6 +477,52 @@ mod win32 {
     const KEYEVENTF_KEYUP: u32 = 0x0002;
     const KEYEVENTF_UNICODE: u32 = 0x0004;
     const MAPVK_VK_TO_VSC: u32 = 0;
+
+    const WH_KEYBOARD_LL: i32 = 13;
+    const WM_KEYDOWN_HOOK: usize = 0x0100;
+    const WM_KEYUP_HOOK: usize = 0x0101;
+    const WM_SYSKEYDOWN_HOOK: usize = 0x0104;
+    const WM_SYSKEYUP_HOOK: usize = 0x0105;
+    const LLKHF_INJECTED: u32 = 0x0000_0010;
+    const GA_ROOT: u32 = 2;
+    const GA_ROOTOWNER: u32 = 3;
+    const WM_QUIT_MSG: u32 = 0x0012;
+    const WM_APP_REINSTALL_HOOK: u32 = 0x8001;
+    const PM_NOREMOVE: u32 = 0x0000;
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    const INFINITE_WAIT: u32 = 0xFFFF_FFFF;
+    const ULTRADESK_INJECTED_EXTRA_INFO: usize = 0x5544_534B;
+
+    type LowLevelKeyboardProc = unsafe extern "system" fn(i32, usize, isize) -> isize;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct WinPoint {
+        x: i32,
+        y: i32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct WinMsg {
+        hwnd: *mut c_void,
+        message: u32,
+        w_param: usize,
+        l_param: isize,
+        time: u32,
+        pt: WinPoint,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    #[allow(dead_code)]
+    struct KbdLlHookStruct {
+        vk_code: u32,
+        scan_code: u32,
+        flags: u32,
+        time: u32,
+        dw_extra_info: usize,
+    }
 
     type FarProc = Option<unsafe extern "system" fn() -> isize>;
     type MonitorEnumProc =
@@ -411,7 +639,7 @@ mod win32 {
                         w_scan,
                         dw_flags,
                         time: 0,
-                        dw_extra_info: 0,
+                        dw_extra_info: ULTRADESK_INJECTED_EXTRA_INFO,
                     },
                 },
             }
@@ -420,6 +648,14 @@ mod win32 {
 
     #[link(name = "kernel32")]
     extern "system" {
+        fn GetCurrentThreadId() -> u32;
+        fn OpenProcess(
+            dw_desired_access: u32,
+            b_inherit_handle: i32,
+            dw_process_id: u32,
+        ) -> *mut c_void;
+        fn WaitForSingleObject(h_handle: *mut c_void, dw_milliseconds: u32) -> u32;
+        fn CloseHandle(h_object: *mut c_void) -> i32;
         fn AttachConsole(dw_process_id: u32) -> i32;
         fn GetStdHandle(n_std_handle: u32) -> *mut c_void;
         fn SetStdHandle(n_std_handle: u32, h_handle: *mut c_void) -> i32;
@@ -460,6 +696,35 @@ mod win32 {
         fn ReleaseDC(hwnd: *mut c_void, hdc: *mut c_void) -> i32;
         fn SendInput(c_inputs: u32, p_inputs: *const WinInput, cb_size: i32) -> u32;
         fn MapVirtualKeyW(u_code: u32, u_map_type: u32) -> u32;
+        fn SetWindowsHookExW(
+            id_hook: i32,
+            lpfn: LowLevelKeyboardProc,
+            hmod: *mut c_void,
+            dw_thread_id: u32,
+        ) -> *mut c_void;
+        fn UnhookWindowsHookEx(hhk: *mut c_void) -> i32;
+        fn CallNextHookEx(hhk: *mut c_void, n_code: i32, w_param: usize, l_param: isize) -> isize;
+        fn GetForegroundWindow() -> *mut c_void;
+        fn IsChild(hwnd_parent: *mut c_void, hwnd: *mut c_void) -> i32;
+        fn GetAncestor(hwnd: *mut c_void, ga_flags: u32) -> *mut c_void;
+        fn IsWindowVisible(hwnd: *mut c_void) -> i32;
+        fn IsIconic(hwnd: *mut c_void) -> i32;
+        fn PeekMessageW(
+            lp_msg: *mut WinMsg,
+            hwnd: *mut c_void,
+            w_msg_filter_min: u32,
+            w_msg_filter_max: u32,
+            w_remove_msg: u32,
+        ) -> i32;
+        fn GetMessageW(
+            lp_msg: *mut WinMsg,
+            hwnd: *mut c_void,
+            w_msg_filter_min: u32,
+            w_msg_filter_max: u32,
+        ) -> i32;
+        fn TranslateMessage(lp_msg: *const WinMsg) -> i32;
+        fn DispatchMessageW(lp_msg: *const WinMsg) -> isize;
+        fn PostThreadMessageW(id_thread: u32, msg: u32, w_param: usize, l_param: isize) -> i32;
     }
 
     #[link(name = "gdi32")]
@@ -1201,12 +1466,305 @@ mod win32 {
             send_inputs(&inputs);
         }
     }
+
+    struct ActiveWinKeyHook {
+        target_hwnd: isize,
+        tx: std::sync::mpsc::Sender<(i32, bool, bool)>,
+        machine: super::WinKeyHookMachine,
+    }
+
+    static WIN_COMBO_ACTIVE: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+
+    static WIN_KEY_HOOK_STATE: std::sync::OnceLock<std::sync::Mutex<Option<ActiveWinKeyHook>>> =
+        std::sync::OnceLock::new();
+
+    fn win_key_hook_slot() -> &'static std::sync::Mutex<Option<ActiveWinKeyHook>> {
+        WIN_KEY_HOOK_STATE.get_or_init(|| std::sync::Mutex::new(None))
+    }
+
+    unsafe fn is_target_hwnd_focused(target_hwnd: isize) -> bool {
+        let target = target_hwnd as *mut c_void;
+        if target.is_null() || IsWindowVisible(target) == 0 || IsIconic(target) != 0 {
+            return false;
+        }
+        let fg = GetForegroundWindow();
+        if fg.is_null() {
+            return false;
+        }
+        if fg == target || IsChild(target, fg) != 0 {
+            return true;
+        }
+        let root = GetAncestor(fg, GA_ROOT);
+        if !root.is_null() && root == target {
+            return true;
+        }
+        let root_owner = GetAncestor(fg, GA_ROOTOWNER);
+        !root_owner.is_null() && root_owner == target
+    }
+
+    unsafe extern "system" fn low_level_keyboard_proc(
+        n_code: i32,
+        w_param: usize,
+        l_param: isize,
+    ) -> isize {
+        if n_code >= 0 && l_param != 0 {
+            let key_state = match w_param {
+                WM_KEYDOWN_HOOK => Some((true, false)),
+                WM_SYSKEYDOWN_HOOK => Some((true, true)),
+                WM_KEYUP_HOOK => Some((false, false)),
+                WM_SYSKEYUP_HOOK => Some((false, true)),
+                _ => None,
+            };
+            if let Some((down, system)) = key_state {
+                let info = &*(l_param as *const KbdLlHookStruct);
+                let is_win_key = info.vk_code == super::VK_LWIN || info.vk_code == super::VK_RWIN;
+                if is_win_key || WIN_COMBO_ACTIVE.load(std::sync::atomic::Ordering::Acquire) {
+                    let self_injected = (info.flags & LLKHF_INJECTED) != 0
+                        && info.dw_extra_info == ULTRADESK_INJECTED_EXTRA_INFO;
+                    if let Ok(mut guard) = win_key_hook_slot().try_lock() {
+                        if let Some(ref mut state) = *guard {
+                            let focused = is_target_hwnd_focused(state.target_hwnd);
+                            let action = state.machine.on_key_event(
+                                info.vk_code,
+                                down,
+                                self_injected,
+                                focused,
+                                true,
+                            );
+                            WIN_COMBO_ACTIVE.store(
+                                state.machine.has_active_capture(),
+                                std::sync::atomic::Ordering::Release,
+                            );
+                            match action {
+                                super::WinKeyAction::PassThrough => {}
+                                super::WinKeyAction::SwallowOnly => return 1,
+                                super::WinKeyAction::SwallowAndForward { vk, down } => {
+                                    let _ = state.tx.send((vk, down, system));
+                                    return 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        CallNextHookEx(null_mut(), n_code, w_param, l_param)
+    }
+
+    fn helper_release_held(only_if_unfocused: bool) {
+        if let Ok(mut guard) = win_key_hook_slot().lock() {
+            if let Some(ref mut state) = *guard {
+                if only_if_unfocused && unsafe { is_target_hwnd_focused(state.target_hwnd) } {
+                    return;
+                }
+                let released = state.machine.on_focus_lost();
+                WIN_COMBO_ACTIVE.store(false, std::sync::atomic::Ordering::Release);
+                for vk in released {
+                    let _ = state.tx.send((vk, false, false));
+                }
+            }
+        }
+    }
+
+    pub fn run_win_key_hook_helper(target_hwnd: isize, parent_pid: u32) -> i32 {
+        if target_hwnd == 0 {
+            return 1;
+        }
+        let (tx, rx) = std::sync::mpsc::channel::<(i32, bool, bool)>();
+        std::thread::spawn(move || {
+            use std::io::Write;
+            let stdout = std::io::stdout();
+            let mut out = stdout.lock();
+            while let Ok((vk, down, system)) = rx.recv() {
+                let line = super::format_hook_event_line(vk, down, system);
+                if out.write_all(line.as_bytes()).is_err() || out.flush().is_err() {
+                    break;
+                }
+            }
+        });
+        {
+            let mut guard = win_key_hook_slot()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            *guard = Some(ActiveWinKeyHook {
+                target_hwnd,
+                tx,
+                machine: super::WinKeyHookMachine::new(),
+            });
+            WIN_COMBO_ACTIVE.store(false, std::sync::atomic::Ordering::Release);
+        }
+
+        unsafe {
+            let mut msg = WinMsg {
+                hwnd: null_mut(),
+                message: 0,
+                w_param: 0,
+                l_param: 0,
+                time: 0,
+                pt: WinPoint { x: 0, y: 0 },
+            };
+            let _ = PeekMessageW(&mut msg, null_mut(), 0, 0, PM_NOREMOVE);
+            let main_tid = GetCurrentThreadId();
+            let hmod = GetModuleHandleW(std::ptr::null());
+            let mut hhook = SetWindowsHookExW(WH_KEYBOARD_LL, low_level_keyboard_proc, hmod, 0);
+            if hhook.is_null() {
+                return 2;
+            }
+
+            if parent_pid != 0 {
+                std::thread::spawn(move || {
+                    let hproc = OpenProcess(SYNCHRONIZE, 0, parent_pid);
+                    if !hproc.is_null() {
+                        let _ = WaitForSingleObject(hproc, INFINITE_WAIT);
+                        let _ = CloseHandle(hproc);
+                        let _ = PostThreadMessageW(main_tid, WM_QUIT_MSG, 0, 0);
+                    }
+                });
+            }
+
+            std::thread::spawn(move || {
+                use std::io::BufRead;
+                let stdin = std::io::stdin();
+                for line in stdin.lock().lines() {
+                    let Ok(cmd) = line else {
+                        break;
+                    };
+                    match cmd.trim() {
+                        "R" => {
+                            let _ = PostThreadMessageW(main_tid, WM_APP_REINSTALL_HOOK, 0, 0);
+                        }
+                        "F" => helper_release_held(true),
+                        "A" => helper_release_held(false),
+                        _ => {}
+                    }
+                }
+                let _ = PostThreadMessageW(main_tid, WM_QUIT_MSG, 0, 0);
+            });
+
+            while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+                if msg.hwnd.is_null() && msg.message == WM_APP_REINSTALL_HOOK {
+                    if !WIN_COMBO_ACTIVE.load(std::sync::atomic::Ordering::Acquire) {
+                        let _ = UnhookWindowsHookEx(hhook);
+                        hhook = SetWindowsHookExW(WH_KEYBOARD_LL, low_level_keyboard_proc, hmod, 0);
+                        if hhook.is_null() {
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                let _ = TranslateMessage(&msg);
+                let _ = DispatchMessageW(&msg);
+            }
+            helper_release_held(false);
+            if !hhook.is_null() {
+                let _ = UnhookWindowsHookEx(hhook);
+            }
+        }
+        if let Ok(mut guard) = win_key_hook_slot().lock() {
+            *guard = None;
+        }
+        WIN_COMBO_ACTIVE.store(false, std::sync::atomic::Ordering::Release);
+        0
+    }
+
+    pub struct WindowsKeyCaptureHook {
+        child: std::sync::Mutex<Option<std::process::Child>>,
+        stdin: std::sync::Mutex<Option<std::process::ChildStdin>>,
+    }
+
+    impl WindowsKeyCaptureHook {
+        pub fn install(
+            target_hwnd: isize,
+            session: crate::session::ControlSession,
+        ) -> Option<Self> {
+            if target_hwnd == 0 {
+                return None;
+            }
+            let exe = std::env::current_exe().ok()?;
+            let mut cmd = std::process::Command::new(exe);
+            cmd.arg("--internal-win-key-hook")
+                .arg(target_hwnd.to_string())
+                .arg(std::process::id().to_string())
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null());
+            super::configure_no_window(&mut cmd);
+            let mut child = cmd.spawn().ok()?;
+            let stdin = child.stdin.take()?;
+            let stdout = child.stdout.take()?;
+
+            std::thread::spawn(move || {
+                use std::io::BufRead;
+                let reader = std::io::BufReader::new(stdout);
+                for line in reader.lines() {
+                    let Ok(text) = line else {
+                        break;
+                    };
+                    if let Some((vk, down, system)) = super::parse_hook_event_line(&text) {
+                        if session.is_connected() {
+                            let _ = session.send_input(crate::input::InputEvent {
+                                event_type: "key".to_string(),
+                                vk,
+                                down,
+                                system,
+                                ..Default::default()
+                            });
+                        }
+                    }
+                }
+            });
+
+            Some(Self {
+                child: std::sync::Mutex::new(Some(child)),
+                stdin: std::sync::Mutex::new(Some(stdin)),
+            })
+        }
+
+        fn send_cmd(&self, cmd: &[u8]) {
+            use std::io::Write;
+            if let Ok(mut guard) = self.stdin.lock() {
+                if let Some(ref mut writer) = *guard {
+                    let _ = writer.write_all(cmd);
+                    let _ = writer.flush();
+                }
+            }
+        }
+
+        pub fn promote_to_front(&self) {
+            self.send_cmd(b"R\n");
+        }
+
+        pub fn on_focus_lost(&self) {
+            self.send_cmd(b"F\n");
+        }
+
+        pub fn release_all_held(&self) {
+            self.send_cmd(b"A\n");
+        }
+    }
+
+    impl Drop for WindowsKeyCaptureHook {
+        fn drop(&mut self) {
+            self.release_all_held();
+            if let Ok(mut guard) = self.stdin.lock() {
+                *guard = None;
+            }
+            if let Ok(mut guard) = self.child.lock() {
+                if let Some(mut child) = guard.take() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+            }
+        }
+    }
 }
 
 #[cfg(target_os = "windows")]
 pub use win32::{
     attach_parent_console, fill_os_random, get_clipboard_text, init_dpi_awareness,
-    set_clipboard_text, wait_pipe_readable, WindowsCapturer, WindowsInjector,
+    run_win_key_hook_helper, set_clipboard_text, wait_pipe_readable, WindowsCapturer,
+    WindowsInjector, WindowsKeyCaptureHook,
 };
 
 #[cfg(test)]
@@ -1315,5 +1873,209 @@ Ethernet adapter Ethernet:\r\n\
         assert!(cmd.contains("8bit.dat"));
         assert!(cmd.contains("start \"\" \"C:\\Program Files\\UltraDesk\\ultradesk-rust.exe\""));
         assert!(!cmd.contains('\0'));
+    }
+
+    #[test]
+    fn test_win_key_hook_machine_focus_capture_and_release() {
+        let mut m = WinKeyHookMachine::new();
+
+        assert_eq!(
+            m.on_key_event(b'A' as u32, true, false, true, true),
+            WinKeyAction::PassThrough
+        );
+        assert_eq!(
+            m.on_key_event(VK_LWIN, true, true, true, true),
+            WinKeyAction::PassThrough
+        );
+        assert_eq!(
+            m.on_key_event(VK_LWIN, true, false, false, true),
+            WinKeyAction::PassThrough
+        );
+        assert_eq!(
+            m.on_key_event(VK_LWIN, false, false, true, true),
+            WinKeyAction::PassThrough
+        );
+
+        assert_eq!(
+            m.on_key_event(VK_LWIN, true, false, true, true),
+            WinKeyAction::SwallowAndForward {
+                vk: VK_LWIN as i32,
+                down: true,
+            }
+        );
+        assert_eq!(
+            m.on_key_event(VK_LWIN, true, false, true, true),
+            WinKeyAction::SwallowOnly
+        );
+        assert_eq!(
+            m.on_key_event(VK_LWIN, false, false, true, true),
+            WinKeyAction::SwallowAndForward {
+                vk: VK_LWIN as i32,
+                down: false,
+            }
+        );
+
+        assert_eq!(
+            m.on_key_event(VK_RWIN, true, false, true, false),
+            WinKeyAction::SwallowOnly
+        );
+        assert_eq!(
+            m.on_key_event(VK_RWIN, false, false, true, false),
+            WinKeyAction::SwallowOnly
+        );
+
+        assert_eq!(
+            m.on_key_event(VK_LWIN, true, false, true, true),
+            WinKeyAction::SwallowAndForward {
+                vk: VK_LWIN as i32,
+                down: true,
+            }
+        );
+        assert_eq!(m.on_focus_lost(), vec![VK_LWIN as i32]);
+        assert!(m.on_focus_lost().is_empty());
+        assert_eq!(
+            m.on_key_event(VK_LWIN, false, false, false, true),
+            WinKeyAction::PassThrough
+        );
+    }
+
+    #[test]
+    fn test_win_key_hook_machine_win_d_and_combos() {
+        let mut m = WinKeyHookMachine::new();
+        let vk_d = b'D' as u32;
+        let vk_s = b'S' as u32;
+        let vk_lshift = 0xA0u32;
+
+        assert!(!m.has_active_capture());
+        assert_eq!(
+            m.on_key_event(VK_LWIN, true, false, true, true),
+            WinKeyAction::SwallowAndForward {
+                vk: VK_LWIN as i32,
+                down: true,
+            }
+        );
+        assert!(m.has_active_capture());
+        assert_eq!(
+            m.on_key_event(vk_d, true, false, true, true),
+            WinKeyAction::SwallowAndForward {
+                vk: vk_d as i32,
+                down: true,
+            }
+        );
+        assert_eq!(
+            m.on_key_event(vk_d, false, false, true, true),
+            WinKeyAction::SwallowAndForward {
+                vk: vk_d as i32,
+                down: false,
+            }
+        );
+        assert!(m.has_active_capture());
+        assert_eq!(
+            m.on_key_event(VK_LWIN, false, false, true, true),
+            WinKeyAction::SwallowAndForward {
+                vk: VK_LWIN as i32,
+                down: false,
+            }
+        );
+        assert!(!m.has_active_capture());
+
+        assert_eq!(
+            m.on_key_event(VK_LWIN, true, false, true, true),
+            WinKeyAction::SwallowAndForward {
+                vk: VK_LWIN as i32,
+                down: true,
+            }
+        );
+        assert_eq!(
+            m.on_key_event(vk_d, true, false, true, true),
+            WinKeyAction::SwallowAndForward {
+                vk: vk_d as i32,
+                down: true,
+            }
+        );
+        assert_eq!(
+            m.on_key_event(VK_LWIN, false, false, true, true),
+            WinKeyAction::SwallowAndForward {
+                vk: VK_LWIN as i32,
+                down: false,
+            }
+        );
+        assert!(m.has_active_capture());
+        assert_eq!(
+            m.on_key_event(vk_d, false, false, true, true),
+            WinKeyAction::SwallowAndForward {
+                vk: vk_d as i32,
+                down: false,
+            }
+        );
+        assert!(!m.has_active_capture());
+
+        assert_eq!(
+            m.on_key_event(VK_LWIN, true, false, true, true),
+            WinKeyAction::SwallowAndForward {
+                vk: VK_LWIN as i32,
+                down: true,
+            }
+        );
+        assert_eq!(
+            m.on_key_event(vk_lshift, true, false, true, true),
+            WinKeyAction::SwallowAndForward {
+                vk: vk_lshift as i32,
+                down: true,
+            }
+        );
+        assert_eq!(
+            m.on_key_event(vk_lshift, true, false, true, true),
+            WinKeyAction::SwallowOnly
+        );
+        assert_eq!(
+            m.on_key_event(vk_s, true, false, true, true),
+            WinKeyAction::SwallowAndForward {
+                vk: vk_s as i32,
+                down: true,
+            }
+        );
+        assert_eq!(
+            m.on_focus_lost(),
+            vec![vk_s as i32, vk_lshift as i32, VK_LWIN as i32]
+        );
+        assert!(!m.has_active_capture());
+
+        assert_eq!(
+            m.on_key_event(VK_LWIN, true, false, true, false),
+            WinKeyAction::SwallowOnly
+        );
+        assert_eq!(
+            m.on_key_event(vk_d, true, false, true, false),
+            WinKeyAction::SwallowOnly
+        );
+        assert_eq!(
+            m.on_key_event(vk_d, false, false, true, false),
+            WinKeyAction::SwallowOnly
+        );
+        assert_eq!(
+            m.on_key_event(VK_LWIN, false, false, true, false),
+            WinKeyAction::SwallowOnly
+        );
+        assert!(!m.has_active_capture());
+
+        assert_eq!(
+            m.on_key_event(b'C' as u32, false, false, true, true),
+            WinKeyAction::PassThrough
+        );
+    }
+
+    #[test]
+    fn test_hook_event_line_roundtrip() {
+        let line = format_hook_event_line(VK_LWIN as i32, true, false);
+        assert_eq!(line, "K 91 1 0\n");
+        assert_eq!(parse_hook_event_line(&line), Some((91, true, false)));
+        assert_eq!(
+            parse_hook_event_line("K 68 0 1\r\n"),
+            Some((68, false, true))
+        );
+        assert_eq!(parse_hook_event_line("K 256 1 0"), None);
+        assert_eq!(parse_hook_event_line("X 91 1 0"), None);
+        assert_eq!(parse_hook_event_line("K 91 2 0"), None);
     }
 }

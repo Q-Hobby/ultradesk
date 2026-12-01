@@ -222,16 +222,20 @@ macos_sh = re.sub(
 )
 macos_sh_path.write_text(macos_sh, encoding="utf-8")
 
-win_ps1_path = root / "packaging" / "windows" / "package-windows.ps1"
-if win_ps1_path.exists():
-    win_ps1 = win_ps1_path.read_text(encoding="utf-8")
-    win_ps1 = re.sub(
-        r"(\[string\]\$Version = 'v)[0-9]+\.[0-9]+\.[0-9]+(')",
-        rf"\g<1>{new_ver}\g<2>",
-        win_ps1,
-        count=1,
-    )
-    win_ps1_path.write_text(win_ps1, encoding="utf-8")
+for win_ps1_rel in [
+    pathlib.Path("packaging/windows/package-windows.ps1"),
+    pathlib.Path("packaging/windows/package-windows-msi.ps1"),
+]:
+    win_ps1_path = root / win_ps1_rel
+    if win_ps1_path.exists():
+        win_ps1 = win_ps1_path.read_text(encoding="utf-8")
+        win_ps1 = re.sub(
+            r"(\[string\]\$Version = 'v)[0-9]+\.[0-9]+\.[0-9]+(')",
+            rf"\g<1>{new_ver}\g<2>",
+            win_ps1,
+            count=1,
+        )
+        win_ps1_path.write_text(win_ps1, encoding="utf-8")
 
 rpm_date = datetime.date.today().strftime("%a %b %d %Y")
 rpm_bullet = f"- {summary}"
@@ -280,7 +284,8 @@ checks = {
     "packaging/debian/changelog": f"ultradesk-rust ({new_ver}-1)" in deb_changelog_path.read_text(),
     "packaging/macos/Info.plist": f"<string>{new_ver}</string>" in plist_path.read_text(),
     "packaging/macos/package-macos.sh": f"v{new_ver}" in macos_sh_path.read_text(),
-    "packaging/windows/package-windows.ps1": f"v{new_ver}" in win_ps1_path.read_text(),
+    "packaging/windows/package-windows.ps1": f"v{new_ver}" in (root / "packaging/windows/package-windows.ps1").read_text(),
+    "packaging/windows/package-windows-msi.ps1": f"v{new_ver}" in (root / "packaging/windows/package-windows-msi.ps1").read_text(),
     "packaging/rpm/fedora/ultradesk-rust.spec": f"Version:        {new_ver}" in (root / "packaging/rpm/fedora/ultradesk-rust.spec").read_text(),
     "packaging/rpm/opensuse/ultradesk-rust.spec": f"Version:        {new_ver}" in (root / "packaging/rpm/opensuse/ultradesk-rust.spec").read_text(),
 }

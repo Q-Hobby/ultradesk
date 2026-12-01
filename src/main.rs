@@ -32,6 +32,8 @@ struct CliArgs {
     clear_master_password: bool,
     auto_approve: bool,
     no_gui: bool,
+    no_tray: bool,
+    start_minimized: bool,
     open_browser: bool,
     update_apply: bool,
     update_check: bool,
@@ -55,6 +57,8 @@ impl Default for CliArgs {
             clear_master_password: false,
             auto_approve: false,
             no_gui: false,
+            no_tray: false,
+            start_minimized: false,
             open_browser: false,
             update_apply: false,
             update_check: false,
@@ -137,6 +141,14 @@ fn parse_args() -> CliArgs {
             }
             "--no-gui" => {
                 cfg.no_gui = true;
+                i += 1;
+            }
+            "--no-tray" => {
+                cfg.no_tray = true;
+                i += 1;
+            }
+            "--start-minimized" | "--background" => {
+                cfg.start_minimized = true;
                 i += 1;
             }
             "--open-browser" => {
@@ -308,6 +320,19 @@ fn open_url_in_browser(url: &str) -> bool {
 }
 
 fn main() {
+    #[cfg(target_os = "windows")]
+    {
+        let raw_args: Vec<String> = env::args().collect();
+        if raw_args.len() >= 4 && raw_args[1] == "--internal-win-key-hook" {
+            let code = match (raw_args[2].parse::<isize>(), raw_args[3].parse::<u32>()) {
+                (Ok(hwnd), Ok(ppid)) => {
+                    ultradesk_rust::windows::run_win_key_hook_helper(hwnd, ppid)
+                }
+                _ => 1,
+            };
+            std::process::exit(code);
+        }
+    }
     ultradesk_rust::windows::init_dpi_awareness();
     let args = parse_args();
     if args.subcommand.is_some() || args.no_gui || args.mcp_enabled || args.mcp_port.is_some() {
@@ -342,6 +367,8 @@ fn main() {
             println!(
                 "  --no-gui               Run headless without opening WebKit2/browser window"
             );
+            println!("  --start-minimized      Start hidden in system tray (alias: --background)");
+            println!("  --no-tray              Disable system tray icon and close-to-tray");
             println!("  --open-browser         Open Portal URL in default web browser");
             return;
         }
@@ -620,6 +647,8 @@ fn main() {
             disable_dmabuf: true,
             disable_compositing: true,
             enable_native_menubar: false,
+            enable_tray: !args.no_tray,
+            start_minimized: args.start_minimized,
         };
 
         match launch_native_gui(gui_config, session.clone(), shutdown.clone()) {
@@ -629,6 +658,7 @@ fn main() {
                     mcp_stop.store(true, Ordering::SeqCst);
                 }
                 session.disconnect();
+                let _ = session.host_stop();
                 let _ = server_handle.join();
                 if let Some((_, h)) = mcp_bg {
                     let _ = h.join();

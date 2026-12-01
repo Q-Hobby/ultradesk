@@ -160,6 +160,15 @@ import { UltraDeskSessionFacade } from '../../../application/facade/ultradesk-se
               }
             </div>
           </div>
+          <label class="check-label" [attr.title]="store.t('minimize_to_tray_title')">
+            <input
+              id="minimizeToTray"
+              type="checkbox"
+              [checked]="store.minimizeToTray()"
+              (change)="onMinimizeToTrayChange($event)"
+            />
+            <span>{{ store.t('minimize_to_tray') }}</span>
+          </label>
           <div id="hostStatusInfo" class="muted">{{ store.hostStatusInfoText() }}</div>
           @if (store.showMacosPermissionBox()) {
             <div id="macosPermissionsBox" class="approval-box">
@@ -393,6 +402,11 @@ export class ConnectModalComponent {
   protected onRememberCredsChange(event: Event): void {
     const target = event.target as HTMLInputElement | null;
     this.facade.updateRememberCreds(Boolean(target?.checked));
+  }
+
+  protected onMinimizeToTrayChange(event: Event): void {
+    const target = event.target as HTMLInputElement | null;
+    this.facade.setMinimizeToTray(Boolean(target?.checked), true);
   }
 
   protected onSavedRemoteSelect(event: Event): void {

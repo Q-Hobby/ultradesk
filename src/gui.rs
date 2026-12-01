@@ -284,9 +284,32 @@ pub enum ToolbarAction {
     SetToolbarCollapsed(bool),
     ToggleFullscreen,
     CopyHostId,
+    ShowWindow,
+    HideToTray,
+    SetMinimizeToTray(bool),
     QuitApplication,
     #[serde(rename = "input", alias = "Input")]
     Input(crate::input::InputEvent),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloseDisposition {
+    HideToTray,
+    ExitApplication,
+}
+
+pub fn decide_window_close(
+    minimize_to_tray_enabled: bool,
+    tray_available: bool,
+    force_quit: bool,
+) -> CloseDisposition {
+    if force_quit {
+        CloseDisposition::ExitApplication
+    } else if minimize_to_tray_enabled && tray_available {
+        CloseDisposition::HideToTray
+    } else {
+        CloseDisposition::ExitApplication
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -300,6 +323,8 @@ pub struct GuiConfig {
     pub disable_dmabuf: bool,
     pub disable_compositing: bool,
     pub enable_native_menubar: bool,
+    pub enable_tray: bool,
+    pub start_minimized: bool,
 }
 
 impl Default for GuiConfig {
@@ -314,6 +339,8 @@ impl Default for GuiConfig {
             disable_dmabuf: true,
             disable_compositing: true,
             enable_native_menubar: false,
+            enable_tray: true,
+            start_minimized: false,
         }
     }
 }
@@ -343,6 +370,7 @@ impl GuiLaunchOutcome {
 enum UserEvent {
     IpcMessage(String),
     MenuEvent(muda::MenuEvent),
+    TrayEvent(tray_icon::TrayIconEvent),
     ExitRequested,
     #[cfg(not(target_os = "linux"))]
     Tick,
@@ -478,15 +506,39 @@ fn run_native_gui_inner(
         }
     };
 
-    if config.enable_native_menubar {
+    let _menu_guard = if config.enable_native_menubar {
         let menu = build_native_menubar();
         let gtk_window = window.gtk_window();
         let vbox_menu = window.default_vbox();
         let _ = menu.init_for_gtk_window(gtk_window, vbox_menu);
+        Some(menu)
+    } else {
+        None
+    };
+
+    let tray_icon = if config.enable_tray {
+        build_tray_icon(config.icon_bytes)
+    } else {
+        None
+    };
+    let tray_available = tray_icon.is_some();
+
+    if tray_available || config.enable_native_menubar {
         let menu_proxy = event_loop.create_proxy();
         muda::MenuEvent::set_event_handler(Some(move |event: muda::MenuEvent| {
             let _ = menu_proxy.send_event(UserEvent::MenuEvent(event));
         }));
+    }
+    if tray_available {
+        let tray_proxy = event_loop.create_proxy();
+        tray_icon::TrayIconEvent::set_event_handler(Some(
+            move |event: tray_icon::TrayIconEvent| {
+                let _ = tray_proxy.send_event(UserEvent::TrayEvent(event));
+            },
+        ));
+        if config.start_minimized {
+            window.set_visible(false);
+        }
     }
 
     let shutdown_timer = shutdown.clone();
@@ -532,12 +584,28 @@ fn run_native_gui_inner(
                 event: tao::event::WindowEvent::CloseRequested,
                 ..
             } => {
-                *control_flow = ControlFlow::Exit;
+                match decide_window_close(
+                    session.minimize_to_tray(),
+                    tray_available,
+                    shutdown.load(Ordering::SeqCst),
+                ) {
+                    CloseDisposition::HideToTray => {
+                        window_loop.set_visible(false);
+                    }
+                    CloseDisposition::ExitApplication => {
+                        *control_flow = ControlFlow::Exit;
+                    }
+                }
             }
             tao::event::Event::UserEvent(user_event) => {
                 match user_event {
                     UserEvent::ExitRequested => {
                         *control_flow = ControlFlow::Exit;
+                    }
+                    UserEvent::TrayEvent(tray_event) => {
+                        if is_tray_restore_event(&tray_event) {
+                            show_and_focus_window(window_loop);
+                        }
                     }
                     UserEvent::IpcMessage(msg) => {
                         if let Ok(action) = serde_json::from_str::<ToolbarAction>(&msg) {
@@ -578,9 +646,59 @@ fn run_native_gui_inner(
         }
     });
 
+    drop(tray_icon);
     shutdown.store(true, Ordering::SeqCst);
     session.disconnect();
     GuiLaunchOutcome::ClosedCleanly
+}
+
+pub fn resolve_webview_data_dir_from(
+    local_app_data: Option<&str>,
+    app_data: Option<&str>,
+    user_profile: Option<&str>,
+    temp_dir: &std::path::Path,
+) -> PathBuf {
+    for base in [local_app_data, app_data].into_iter().flatten() {
+        let trimmed = base.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed)
+                .join("ultradesk-rust")
+                .join("WebView2");
+        }
+    }
+    if let Some(home) = user_profile {
+        let trimmed = home.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed)
+                .join("AppData")
+                .join("Local")
+                .join("ultradesk-rust")
+                .join("WebView2");
+        }
+    }
+    temp_dir.join("ultradesk-rust-webview2")
+}
+
+#[cfg(all(feature = "gui", not(target_os = "linux")))]
+fn resolve_webview_data_dir() -> Option<PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        let local_app_data = std::env::var("LOCALAPPDATA").ok();
+        let app_data = std::env::var("APPDATA").ok();
+        let user_profile = std::env::var("USERPROFILE").ok();
+        let dir = resolve_webview_data_dir_from(
+            local_app_data.as_deref(),
+            app_data.as_deref(),
+            user_profile.as_deref(),
+            &std::env::temp_dir(),
+        );
+        let _ = std::fs::create_dir_all(&dir);
+        Some(dir)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        None
+    }
 }
 
 #[cfg(all(feature = "gui", not(target_os = "linux")))]
@@ -606,6 +724,7 @@ fn run_native_gui_inner(
 
     let mut window_builder = WindowBuilder::new()
         .with_title(&config.title)
+        .with_visible(false)
         .with_inner_size(tao::dpi::LogicalSize::new(
             config.default_width,
             config.default_height,
@@ -622,8 +741,9 @@ fn run_native_gui_inner(
         }
     };
 
+    let mut web_context = wry::WebContext::new(resolve_webview_data_dir());
     let ipc_proxy = event_loop.create_proxy();
-    let webview_builder = wry::WebViewBuilder::new()
+    let webview_builder = wry::WebViewBuilder::new_with_web_context(&mut web_context)
         .with_url(&config.url)
         .with_ipc_handler(move |req| {
             let body = req.into_body();
@@ -633,10 +753,11 @@ fn run_native_gui_inner(
     let webview = match webview_builder.build(&window) {
         Ok(wv) => Rc::new(wv),
         Err(e) => {
+            drop(window);
             return GuiLaunchOutcome::FallbackToBrowser(format!(
                 "failed to build native webview: {}",
                 e
-            ))
+            ));
         }
     };
 
@@ -649,14 +770,43 @@ fn run_native_gui_inner(
             use tao::platform::windows::WindowExtWindows;
             let _ = unsafe { menu.init_for_hwnd(window.hwnd()) };
         }
-        let menu_proxy = event_loop.create_proxy();
-        muda::MenuEvent::set_event_handler(Some(move |event: muda::MenuEvent| {
-            let _ = menu_proxy.send_event(UserEvent::MenuEvent(event));
-        }));
         Some(menu)
     } else {
         None
     };
+
+    let tray_icon = if config.enable_tray {
+        build_tray_icon(config.icon_bytes)
+    } else {
+        None
+    };
+    let tray_available = tray_icon.is_some();
+
+    if tray_available || config.enable_native_menubar {
+        let menu_proxy = event_loop.create_proxy();
+        muda::MenuEvent::set_event_handler(Some(move |event: muda::MenuEvent| {
+            let _ = menu_proxy.send_event(UserEvent::MenuEvent(event));
+        }));
+    }
+    if tray_available {
+        let tray_proxy = event_loop.create_proxy();
+        tray_icon::TrayIconEvent::set_event_handler(Some(
+            move |event: tray_icon::TrayIconEvent| {
+                let _ = tray_proxy.send_event(UserEvent::TrayEvent(event));
+            },
+        ));
+    }
+    if !(config.start_minimized && tray_available) {
+        window.set_visible(true);
+    }
+
+    #[cfg(target_os = "windows")]
+    let win_key_hook = {
+        use tao::platform::windows::WindowExtWindows;
+        crate::windows::WindowsKeyCaptureHook::install(window.hwnd(), session.clone())
+    };
+    #[cfg(not(target_os = "windows"))]
+    let win_key_hook: Option<crate::windows::WindowsKeyCaptureHook> = None;
 
     let viewer_path = config.viewer_path.clone();
     let mut last_mtime: Option<std::time::SystemTime> = viewer_path
@@ -682,6 +832,7 @@ fn run_native_gui_inner(
 
     let webview_loop = webview.clone();
     let window_loop = &window;
+    let mut hook_tick_counter: u32 = 0;
 
     event_loop.run_return(|event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
@@ -690,16 +841,60 @@ fn run_native_gui_inner(
                 event: tao::event::WindowEvent::CloseRequested,
                 ..
             } => {
-                *control_flow = ControlFlow::Exit;
+                match decide_window_close(
+                    session.minimize_to_tray(),
+                    tray_available,
+                    shutdown.load(Ordering::SeqCst),
+                ) {
+                    CloseDisposition::HideToTray => {
+                        if let Some(ref hook) = win_key_hook {
+                            hook.release_all_held();
+                        }
+                        window_loop.set_visible(false);
+                    }
+                    CloseDisposition::ExitApplication => {
+                        *control_flow = ControlFlow::Exit;
+                    }
+                }
+            }
+            tao::event::Event::WindowEvent {
+                event: tao::event::WindowEvent::Focused(true),
+                ..
+            } => {
+                if let Some(ref hook) = win_key_hook {
+                    hook.promote_to_front();
+                }
+            }
+            tao::event::Event::WindowEvent {
+                event: tao::event::WindowEvent::Focused(false),
+                ..
+            } => {
+                if let Some(ref hook) = win_key_hook {
+                    hook.on_focus_lost();
+                }
             }
             tao::event::Event::UserEvent(user_event) => match user_event {
                 UserEvent::ExitRequested => {
                     *control_flow = ControlFlow::Exit;
                 }
+                UserEvent::TrayEvent(tray_event) => {
+                    if is_tray_restore_event(&tray_event) {
+                        show_and_focus_window(window_loop);
+                        if let Some(ref hook) = win_key_hook {
+                            hook.promote_to_front();
+                        }
+                    }
+                }
                 UserEvent::Tick => {
                     if shutdown.load(Ordering::SeqCst) {
                         *control_flow = ControlFlow::Exit;
                         return;
+                    }
+                    hook_tick_counter = hook_tick_counter.wrapping_add(1);
+                    if hook_tick_counter <= 6 || hook_tick_counter.is_multiple_of(4) {
+                        if let Some(ref hook) = win_key_hook {
+                            hook.promote_to_front();
+                        }
                     }
                     if let Some(ref path) = viewer_path {
                         if let Ok(metadata) = std::fs::metadata(path) {
@@ -760,10 +955,85 @@ fn run_native_gui_inner(
         }
     });
 
+    drop(win_key_hook);
+    drop(tray_icon);
     ticker_stop.store(true, Ordering::SeqCst);
     shutdown.store(true, Ordering::SeqCst);
     session.disconnect();
     GuiLaunchOutcome::ClosedCleanly
+}
+
+#[cfg(feature = "gui")]
+fn show_and_focus_window(window: &tao::window::Window) {
+    window.set_visible(true);
+    window.set_minimized(false);
+    window.set_focus();
+}
+
+#[cfg(feature = "gui")]
+fn is_tray_restore_event(event: &tray_icon::TrayIconEvent) -> bool {
+    matches!(
+        event,
+        tray_icon::TrayIconEvent::Click {
+            button: tray_icon::MouseButton::Left,
+            button_state: tray_icon::MouseButtonState::Up,
+            ..
+        } | tray_icon::TrayIconEvent::DoubleClick {
+            button: tray_icon::MouseButton::Left,
+            ..
+        }
+    )
+}
+
+#[cfg(feature = "gui")]
+fn build_tray_menu() -> muda::Menu {
+    let menu = muda::Menu::new();
+    let show_item = muda::MenuItem::with_id("ShowWindow", "Show / Hide UltraDesk", true, None);
+    let connect_item = muda::MenuItem::with_id("ToggleConnectModal", "Connect...", true, None);
+    let disconnect_item = muda::MenuItem::with_id("DisconnectRemote", "Disconnect", true, None);
+    let start_share_item =
+        muda::MenuItem::with_id("StartHostSharing", "Start host sharing", true, None);
+    let stop_share_item =
+        muda::MenuItem::with_id("StopHostSharing", "Stop host sharing", true, None);
+    let quit_item = muda::MenuItem::with_id("QuitApplication", "Quit UltraDesk", true, None);
+    let _ = menu.append_items(&[
+        &show_item,
+        &muda::PredefinedMenuItem::separator(),
+        &connect_item,
+        &disconnect_item,
+        &muda::PredefinedMenuItem::separator(),
+        &start_share_item,
+        &stop_share_item,
+        &muda::PredefinedMenuItem::separator(),
+        &quit_item,
+    ]);
+    menu
+}
+
+#[cfg(feature = "gui")]
+fn build_tray_icon(icon_bytes: Option<&'static [u8]>) -> Option<tray_icon::TrayIcon> {
+    let icon = icon_bytes.and_then(|bytes| {
+        image::load_from_memory(bytes).ok().and_then(|img| {
+            let rgba = img.to_rgba8();
+            let (w, h) = rgba.dimensions();
+            tray_icon::Icon::from_rgba(rgba.into_raw(), w, h).ok()
+        })
+    });
+    let menu = build_tray_menu();
+    let mut builder = tray_icon::TrayIconBuilder::new()
+        .with_menu(Box::new(menu))
+        .with_tooltip("UltraDesk")
+        .with_menu_on_left_click(false);
+    if let Some(ic) = icon {
+        builder = builder.with_icon(ic);
+    }
+    match builder.build() {
+        Ok(tray) => Some(tray),
+        Err(e) => {
+            eprintln!("Warning: failed to create system tray icon ({})", e);
+            None
+        }
+    }
 }
 
 #[cfg(feature = "gui")]
@@ -783,6 +1053,19 @@ fn dispatch_toolbar_action(
                 window.set_fullscreen(Some(tao::window::Fullscreen::Borderless(None)));
             }
         }
+        ToolbarAction::ShowWindow => {
+            if window.is_visible() {
+                window.set_visible(false);
+            } else {
+                show_and_focus_window(window);
+            }
+        }
+        ToolbarAction::HideToTray => {
+            window.set_visible(false);
+        }
+        ToolbarAction::SetMinimizeToTray(enabled) => {
+            let _ = session.update_ui_preferences(None, None, None, Some(enabled));
+        }
         ToolbarAction::QuitApplication => {
             *control_flow = tao::event_loop::ControlFlow::Exit;
         }
@@ -791,14 +1074,26 @@ fn dispatch_toolbar_action(
         }
         ref act => {
             match act {
+                ToolbarAction::ToggleConnectModal if !from_webview => {
+                    show_and_focus_window(window);
+                }
+                ToolbarAction::DisconnectRemote if !from_webview => {
+                    session.disconnect();
+                }
+                ToolbarAction::StartHostSharing if !from_webview => {
+                    let _ = session.host_start();
+                }
+                ToolbarAction::StopHostSharing if !from_webview => {
+                    let _ = session.host_stop();
+                }
                 ToolbarAction::SetTheme(ref theme) => {
-                    let _ = session.update_ui_preferences(Some(theme.as_str()), None, None);
+                    let _ = session.update_ui_preferences(Some(theme.as_str()), None, None, None);
                 }
                 ToolbarAction::SetLanguage(ref lang) => {
-                    let _ = session.update_ui_preferences(None, Some(lang.as_str()), None);
+                    let _ = session.update_ui_preferences(None, Some(lang.as_str()), None, None);
                 }
                 ToolbarAction::SetToolbarCollapsed(collapsed) => {
-                    let _ = session.update_ui_preferences(None, None, Some(*collapsed));
+                    let _ = session.update_ui_preferences(None, None, Some(*collapsed), None);
                 }
                 _ => {}
             }
@@ -924,6 +1219,8 @@ fn build_native_menubar() -> muda::Menu {
 #[cfg(feature = "gui")]
 fn menu_id_to_action(id: &str) -> Option<ToolbarAction> {
     match id {
+        "ShowWindow" => Some(ToolbarAction::ShowWindow),
+        "HideToTray" => Some(ToolbarAction::HideToTray),
         "ToggleConnectModal" => Some(ToolbarAction::ToggleConnectModal),
         "DisconnectRemote" => Some(ToolbarAction::DisconnectRemote),
         "StartHostSharing" => Some(ToolbarAction::StartHostSharing),
@@ -956,5 +1253,61 @@ fn menu_id_to_action(id: &str) -> Option<ToolbarAction> {
         "SetLanguage:vi" => Some(ToolbarAction::SetLanguage(LanguageCode::Vi)),
         "SetLanguage:en" => Some(ToolbarAction::SetLanguage(LanguageCode::En)),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_decide_window_close_matrix() {
+        assert_eq!(
+            decide_window_close(true, true, false),
+            CloseDisposition::HideToTray
+        );
+        assert_eq!(
+            decide_window_close(true, false, false),
+            CloseDisposition::ExitApplication
+        );
+        assert_eq!(
+            decide_window_close(false, true, false),
+            CloseDisposition::ExitApplication
+        );
+        assert_eq!(
+            decide_window_close(true, true, true),
+            CloseDisposition::ExitApplication
+        );
+    }
+
+    #[test]
+    fn test_resolve_webview_data_dir_from_prefers_writable_local_appdata() {
+        let fallback_tmp = PathBuf::from("/tmp");
+        assert_eq!(
+            resolve_webview_data_dir_from(
+                Some(r"C:\Users\Alice\AppData\Local"),
+                Some(r"C:\Users\Alice\AppData\Roaming"),
+                Some(r"C:\Users\Alice"),
+                &fallback_tmp,
+            ),
+            PathBuf::from(r"C:\Users\Alice\AppData\Local")
+                .join("ultradesk-rust")
+                .join("WebView2")
+        );
+        assert_eq!(
+            resolve_webview_data_dir_from(
+                None,
+                Some(r"C:\Users\Alice\AppData\Roaming"),
+                Some(r"C:\Users\Alice"),
+                &fallback_tmp,
+            ),
+            PathBuf::from(r"C:\Users\Alice\AppData\Roaming")
+                .join("ultradesk-rust")
+                .join("WebView2")
+        );
+        assert_eq!(
+            resolve_webview_data_dir_from(None, None, None, &fallback_tmp),
+            fallback_tmp.join("ultradesk-rust-webview2")
+        );
     }
 }

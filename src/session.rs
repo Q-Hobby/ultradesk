@@ -430,18 +430,9 @@ impl RegistrationTransport {
             .ok_or_else(|| "not connected".to_string())?;
         ch.set_timeout(Some(remaining));
         let mut temp = [0u8; 4096];
-        let n = ch.read(&mut temp).map_err(|e| {
-            if matches!(
-                e.kind(),
-                std::io::ErrorKind::TimedOut
-                    | std::io::ErrorKind::WouldBlock
-                    | std::io::ErrorKind::Interrupted
-            ) {
-                "TimeoutError: transport deadline".to_string()
-            } else {
-                format!("read error: {}", e)
-            }
-        })?;
+        let n = ch
+            .read(&mut temp)
+            .map_err(|e| classify_transport_read_error(&e))?;
         if n == 0 {
             return Err("EOFError: server closed transport".to_string());
         }
@@ -695,6 +686,136 @@ pub fn allow_insecure_relay_tls(original_certificate_policy: bool) -> bool {
     original_certificate_policy
 }
 
+pub fn is_unexpected_eof_error(err: &std::io::Error) -> bool {
+    if matches!(
+        err.kind(),
+        std::io::ErrorKind::UnexpectedEof
+            | std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::BrokenPipe
+    ) {
+        return true;
+    }
+    let lower = err.to_string().to_ascii_lowercase();
+    lower.contains("unexpected eof")
+        || lower.contains("0a000126")
+        || lower.contains("ssl_error_zero_return")
+        || lower.contains("connection reset")
+        || lower.contains("broken pipe")
+        || lower.contains("connection aborted")
+}
+
+pub fn classify_transport_read_error(err: &std::io::Error) -> String {
+    if matches!(
+        err.kind(),
+        std::io::ErrorKind::TimedOut
+            | std::io::ErrorKind::WouldBlock
+            | std::io::ErrorKind::Interrupted
+    ) {
+        "TimeoutError: transport deadline".to_string()
+    } else if is_unexpected_eof_error(err) {
+        "EOFError: server closed transport".to_string()
+    } else {
+        format!("read error: {}", err)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DisconnectReason {
+    UserRequested,
+    TerminalAuthOrReject(String),
+    TerminalSecurity(String),
+    PartnerOffline(String),
+    TransientTransport(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReconnectPolicy {
+    pub max_attempts: u32,
+    pub initial_connect_max_attempts: u32,
+    pub initial_delay: Duration,
+    pub max_delay: Duration,
+}
+
+impl Default for ReconnectPolicy {
+    fn default() -> Self {
+        Self {
+            max_attempts: 10,
+            initial_connect_max_attempts: 3,
+            initial_delay: Duration::from_secs(1),
+            max_delay: Duration::from_secs(15),
+        }
+    }
+}
+
+impl ReconnectPolicy {
+    pub fn delay_for_attempt(&self, attempt: u32) -> Duration {
+        let shift = attempt.saturating_sub(1).min(10);
+        let mult = 1u32.checked_shl(shift).unwrap_or(u32::MAX);
+        self.initial_delay.saturating_mul(mult).min(self.max_delay)
+    }
+
+    pub fn should_retry(
+        &self,
+        reason: &DisconnectReason,
+        was_ever_connected: bool,
+        next_attempt: u32,
+    ) -> Option<(u32, Duration)> {
+        if next_attempt == 0 {
+            return None;
+        }
+        let allowed_max = match reason {
+            DisconnectReason::UserRequested
+            | DisconnectReason::TerminalAuthOrReject(_)
+            | DisconnectReason::TerminalSecurity(_) => 0,
+            DisconnectReason::PartnerOffline(_) => {
+                if was_ever_connected {
+                    self.max_attempts
+                } else {
+                    0
+                }
+            }
+            DisconnectReason::TransientTransport(_) => {
+                if was_ever_connected {
+                    self.max_attempts
+                } else {
+                    self.initial_connect_max_attempts.min(self.max_attempts)
+                }
+            }
+        };
+        if next_attempt <= allowed_max {
+            Some((allowed_max, self.delay_for_attempt(next_attempt)))
+        } else {
+            None
+        }
+    }
+}
+
+pub fn classify_disconnect_error(err: &str) -> DisconnectReason {
+    let lower = err.to_ascii_lowercase();
+    if lower.contains("wrong password")
+        || lower.contains("sai mật khẩu")
+        || lower.contains("từ chối")
+        || lower.contains("partner id and password are required")
+        || lower.contains("seventeen terms")
+        || lower.contains("command 60")
+    {
+        return DisconnectReason::TerminalAuthOrReject(err.to_string());
+    }
+    if lower.contains("e2e")
+        || lower.contains("encrypted packet")
+        || lower.contains("mac verification")
+        || lower.contains("handshake answer")
+        || lower.contains("refusing")
+    {
+        return DisconnectReason::TerminalSecurity(err.to_string());
+    }
+    if lower.contains("không online") || lower.contains("không tồn tại") {
+        return DisconnectReason::PartnerOffline(err.to_string());
+    }
+    DisconnectReason::TransientTransport(err.to_string())
+}
+
 fn build_tls_connector(insecure: bool) -> Result<TlsConnector, String> {
     let mut builder = TlsConnector::builder();
     if insecure {
@@ -754,11 +875,17 @@ pub struct SavedCredentials {
     pub language: String,
     #[serde(default)]
     pub toolbar_collapsed: bool,
+    #[serde(default = "default_minimize_to_tray_true")]
+    pub minimize_to_tray: bool,
     #[serde(default)]
     pub dismissed_update_version: Option<String>,
 }
 
 fn default_remember_true() -> bool {
+    true
+}
+
+fn default_minimize_to_tray_true() -> bool {
     true
 }
 
@@ -784,6 +911,7 @@ impl Default for SavedCredentials {
             theme: default_theme_mode(),
             language: default_ui_language(),
             toolbar_collapsed: false,
+            minimize_to_tray: true,
             dismissed_update_version: None,
         }
     }
@@ -938,6 +1066,14 @@ pub struct SessionState {
     pub saved_language: String,
     #[serde(default)]
     pub saved_toolbar_collapsed: bool,
+    #[serde(default = "default_minimize_to_tray_true")]
+    pub saved_minimize_to_tray: bool,
+    #[serde(default)]
+    pub reconnecting: bool,
+    #[serde(default)]
+    pub reconnect_attempt: u32,
+    #[serde(default)]
+    pub reconnect_max_attempts: u32,
     #[serde(default)]
     pub frame_version: u64,
     #[serde(default)]
@@ -1017,6 +1153,10 @@ impl Default for SessionState {
             saved_theme: saved.theme,
             saved_language: saved.language,
             saved_toolbar_collapsed: saved.toolbar_collapsed,
+            saved_minimize_to_tray: saved.minimize_to_tray,
+            reconnecting: false,
+            reconnect_attempt: 0,
+            reconnect_max_attempts: 0,
             frame_version: 1,
             monitors: vec![(0, 0, 1024, 768)],
             selected_monitor: None,
@@ -1071,6 +1211,7 @@ pub struct ControlSessionInner {
     pub h264_ring: VecDeque<(u64, crate::video::H264VideoFrame)>,
     pub latest_frame_is_h264: bool,
     pub h264_canvas_synced_version: u64,
+    pub reconnect_policy: ReconnectPolicy,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1084,6 +1225,7 @@ pub enum RawFrameStatus {
 pub struct ControlSession {
     pub inner: Arc<Mutex<ControlSessionInner>>,
     pub stop_flag: Arc<AtomicBool>,
+    pub connected_flag: Arc<AtomicBool>,
     pub generation: Arc<AtomicU64>,
     pub frame_notify: Arc<(Mutex<u64>, Condvar)>,
 }
@@ -1209,11 +1351,13 @@ impl ControlSession {
             h264_ring: VecDeque::with_capacity(32),
             latest_frame_is_h264: false,
             h264_canvas_synced_version: 1,
+            reconnect_policy: ReconnectPolicy::default(),
         };
         Self::sync_state_fields(&mut inner);
         Self {
             inner: Arc::new(Mutex::new(inner)),
             stop_flag: Arc::new(AtomicBool::new(false)),
+            connected_flag: Arc::new(AtomicBool::new(false)),
             generation: Arc::new(AtomicU64::new(0)),
             frame_notify: Arc::new((Mutex::new(1), Condvar::new())),
         }
@@ -1880,6 +2024,7 @@ impl ControlSession {
         } else if crate::e2e::is_e2e_frame(payload) {
             let msg = "Unexpected E2E encrypted packet before handshake".to_string();
             guard.login_acknowledged = false;
+            self.connected_flag.store(false, Ordering::Relaxed);
             Self::reset_h264_session_state(&mut guard);
             guard.state.state = "disconnected".to_string();
             guard.state.error = Some(msg.clone());
@@ -1993,6 +2138,11 @@ impl ControlSession {
                         }
                         let _ = Self::dispatch_payload(&mut guard, b"17", false, None);
                         guard.state.state = "connected".to_string();
+                        self.connected_flag.store(true, Ordering::Relaxed);
+                        guard.state.reconnecting = false;
+                        guard.state.reconnect_attempt = 0;
+                        guard.state.reconnect_max_attempts = 0;
+                        guard.state.error = None;
                         guard.state.last_message = format!("Remote desktop size {}x{}", w, h);
                         Self::sync_state_fields(&mut guard);
                         self.notify_frame_version(guard.screen.version);
@@ -2459,6 +2609,7 @@ impl ControlSession {
                 theme: existing.theme,
                 language: existing.language,
                 toolbar_collapsed: existing.toolbar_collapsed,
+                minimize_to_tray: existing.minimize_to_tray,
                 dismissed_update_version: existing.dismissed_update_version,
             }
         } else {
@@ -2474,6 +2625,7 @@ impl ControlSession {
                 theme: existing.theme,
                 language: existing.language,
                 toolbar_collapsed: existing.toolbar_collapsed,
+                minimize_to_tray: existing.minimize_to_tray,
                 dismissed_update_version: existing.dismissed_update_version,
             }
         };
@@ -2487,11 +2639,30 @@ impl ControlSession {
         Ok(())
     }
 
+    pub fn is_connected(&self) -> bool {
+        self.connected_flag.load(Ordering::Relaxed)
+    }
+
+    pub fn connected_flag(&self) -> Arc<AtomicBool> {
+        self.connected_flag.clone()
+    }
+
+    pub fn minimize_to_tray(&self) -> bool {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.state.saved_minimize_to_tray
+    }
+
+    pub fn set_reconnect_policy(&self, policy: ReconnectPolicy) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.reconnect_policy = policy;
+    }
+
     pub fn update_ui_preferences(
         &self,
         theme: Option<&str>,
         language: Option<&str>,
         toolbar_collapsed: Option<bool>,
+        minimize_to_tray: Option<bool>,
     ) -> Result<(), String> {
         const VALID_THEMES: &[&str] = &[
             "auto-time",
@@ -2530,12 +2701,16 @@ impl ControlSession {
         if let Some(c) = toolbar_collapsed {
             creds.toolbar_collapsed = c;
         }
+        if let Some(m) = minimize_to_tray {
+            creds.minimize_to_tray = m;
+        }
         save_credentials_to(&creds_path, &creds)?;
 
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.state.saved_theme = creds.theme;
         guard.state.saved_language = creds.language;
         guard.state.saved_toolbar_collapsed = creds.toolbar_collapsed;
+        guard.state.saved_minimize_to_tray = creds.minimize_to_tray;
         Ok(())
     }
 
@@ -2588,12 +2763,16 @@ impl ControlSession {
             guard.rectangles_applied = 0;
             guard.outbound_queue.clear();
             guard.login_acknowledged = false;
+            self.connected_flag.store(false, Ordering::Relaxed);
             Self::reset_h264_session_state(&mut guard);
             guard.e2e = crate::e2e::E2eNegotiationState::Disabled;
             guard.e2e_policy = e2e_channel_policy_for_target(partner_id);
             guard.files.reset_for_new_session();
             guard.audio.clear();
             guard.state.state = "connecting".to_string();
+            guard.state.reconnecting = false;
+            guard.state.reconnect_attempt = 0;
+            guard.state.reconnect_max_attempts = 0;
             guard.state.frames = 0;
             guard.state.error = None;
             guard.state.last_message =
@@ -2616,12 +2795,17 @@ impl ControlSession {
         self.generation.fetch_add(1, Ordering::SeqCst);
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.login_acknowledged = false;
+        self.connected_flag.store(false, Ordering::Relaxed);
         guard.outbound_queue.clear();
         Self::reset_h264_session_state(&mut guard);
         guard.e2e = crate::e2e::E2eNegotiationState::Disabled;
         guard.files.reset_for_new_session();
         guard.audio.clear();
         guard.state.state = "disconnected".to_string();
+        guard.state.reconnecting = false;
+        guard.state.reconnect_attempt = 0;
+        guard.state.reconnect_max_attempts = 0;
+        guard.state.error = None;
         guard.state.last_message = "Disconnected".to_string();
         Self::sync_state_fields(&mut guard);
         self.notify_frame_version(0);
@@ -2629,6 +2813,18 @@ impl ControlSession {
 
     fn is_active(&self, gen: u64) -> bool {
         !self.stop_flag.load(Ordering::SeqCst) && self.generation.load(Ordering::SeqCst) == gen
+    }
+
+    fn wait_interruptible(&self, gen: u64, duration: Duration) -> bool {
+        let deadline = Instant::now() + duration;
+        while Instant::now() < deadline {
+            if !self.is_active(gen) {
+                return false;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            thread::sleep(remaining.min(Duration::from_millis(50)));
+        }
+        self.is_active(gen)
     }
 
     fn drain_and_send(
@@ -2639,11 +2835,11 @@ impl ControlSession {
         held_buttons: &mut BTreeSet<String>,
         was_logged_in: &mut bool,
         last_cipher: &mut Option<crate::e2e::E2eSessionCipher>,
-    ) {
+    ) -> Result<(), String> {
         let queued: Vec<(Vec<u8>, bool, Option<InputEvent>)> = {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if !guard.login_acknowledged {
-                return;
+                return Ok(());
             }
             *was_logged_in = true;
             let raw_items: Vec<_> = std::mem::take(&mut guard.outbound_queue);
@@ -2661,7 +2857,7 @@ impl ControlSession {
             sealed
         };
         for (payload, unicode_bytes, evt_opt) in queued {
-            let _ = relay.send_relay(&payload, &route.public_ip, route.tcp_port, unicode_bytes);
+            relay.send_relay(&payload, &route.public_ip, route.tcp_port, unicode_bytes)?;
             if let Some(evt) = evt_opt {
                 match evt.event_type.as_str() {
                     "key" => {
@@ -2683,6 +2879,7 @@ impl ControlSession {
                 }
             }
         }
+        Ok(())
     }
 
     pub fn resolve_lan_endpoint(&self, partner_id: &str) -> Option<(String, u16)> {
@@ -2798,171 +2995,284 @@ impl ControlSession {
     }
 
     fn run_worker(&self, gen: u64, reg_profile: RegistrationProfile, partner: PartnerProfile) {
-        let mut held_keys = BTreeSet::<i32>::new();
-        let mut held_buttons = BTreeSet::<String>::new();
-        let mut was_logged_in = false;
-        let mut last_cipher: Option<crate::e2e::E2eSessionCipher> = None;
+        const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(25);
         let target_id = partner.request_terms.get(1).cloned().unwrap_or_default();
+        let mut was_ever_connected = false;
+        let mut retry_attempt: u32 = 0;
 
-        let (mut reg_opt, mut relay, route) =
-            if let Some((lan_ip, lan_port)) = self.resolve_lan_endpoint(&target_id) {
-                match self.establish_lan_session(&lan_ip, lan_port, &partner) {
-                    Ok((transport, route)) => (None, transport, route),
-                    Err(err) => {
-                        if self.generation.load(Ordering::SeqCst) == gen {
-                            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                            guard.state.state = "disconnected".to_string();
-                            guard.state.error = Some(err.clone());
-                            guard.state.last_message = err;
-                            Self::sync_state_fields(&mut guard);
-                            self.notify_frame_version(0);
-                        }
-                        return;
-                    }
-                }
-            } else {
-                match self.establish_relay_session(&reg_profile, &partner) {
-                    Ok((reg, relay, route)) => (Some(reg), relay, route),
-                    Err(err) => {
-                        if self.generation.load(Ordering::SeqCst) == gen {
-                            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                            guard.state.state = "disconnected".to_string();
-                            guard.state.error = Some(err.clone());
-                            guard.state.last_message = err;
-                            Self::sync_state_fields(&mut guard);
-                            self.notify_frame_version(0);
-                        }
-                        return;
-                    }
-                }
-            };
+        loop {
+            if !self.is_active(gen) {
+                break;
+            }
 
-        let mut last_clip_poll = Instant::now();
-        while self.is_active(gen) {
-            if last_clip_poll.elapsed() >= Duration::from_millis(800) {
-                last_clip_poll = Instant::now();
-                let (should_poll, prev_recv, prev_sent) = {
-                    let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                    (
-                        guard.login_acknowledged && guard.clipboard.auto_sync_system,
-                        guard.clipboard.updates_received,
-                        guard.clipboard.updates_sent,
-                    )
+            let establish_res =
+                if let Some((lan_ip, lan_port)) = self.resolve_lan_endpoint(&target_id) {
+                    self.establish_lan_session(&lan_ip, lan_port, &partner)
+                        .map(|(transport, route)| (None, transport, route))
+                } else {
+                    self.establish_relay_session(&reg_profile, &partner)
+                        .map(|(reg, relay, route)| (Some(reg), relay, route))
                 };
-                if should_poll {
-                    if let Some(sys_clip) = get_linux_system_clipboard() {
-                        if !sys_clip.is_empty() {
-                            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                            if guard.login_acknowledged
-                                && guard.clipboard.auto_sync_system
-                                && guard.clipboard.updates_received == prev_recv
-                                && guard.clipboard.updates_sent == prev_sent
-                                && !clipboard_text_eq(&sys_clip, &guard.clipboard.local_text)
-                                && !clipboard_text_eq(&sys_clip, &guard.clipboard.remote_text)
-                            {
-                                guard.clipboard.local_text = sys_clip.clone();
-                                guard.clipboard.updates_sent += 1;
-                                if let Ok((payload, unicode_bytes)) =
-                                    encode_clipboard_for_remote(&sys_clip)
-                                {
-                                    let _ = Self::dispatch_payload(
-                                        &mut guard,
-                                        &payload,
-                                        unicode_bytes,
-                                        None,
-                                    );
+
+            let mut disconnect_err: Option<String> = None;
+
+            match establish_res {
+                Ok((mut reg_opt, mut relay, route)) => {
+                    let mut held_keys = BTreeSet::<i32>::new();
+                    let mut held_buttons = BTreeSet::<String>::new();
+                    let mut was_logged_in = false;
+                    let mut last_cipher: Option<crate::e2e::E2eSessionCipher> = None;
+                    let mut last_clip_poll = Instant::now();
+                    let mut last_keepalive = Instant::now();
+
+                    while self.is_active(gen) {
+                        if last_keepalive.elapsed() >= KEEPALIVE_INTERVAL {
+                            last_keepalive = Instant::now();
+                            if let Some(ref mut reg) = reg_opt {
+                                let _ = reg.send_command(b"2");
+                                if let Err(e) = relay.send_system(b"ping", false) {
+                                    disconnect_err = Some(e);
+                                    break;
                                 }
-                                Self::sync_state_fields(&mut guard);
+                            }
+                            if was_logged_in {
+                                let mut guard =
+                                    self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                                if guard.login_acknowledged {
+                                    let _ = Self::dispatch_payload(&mut guard, b"20", false, None);
+                                }
                             }
                         }
-                    }
-                }
-            }
-            self.drain_and_send(
-                &mut relay,
-                &route,
-                &mut held_keys,
-                &mut held_buttons,
-                &mut was_logged_in,
-                &mut last_cipher,
-            );
 
-            match relay.receive_body() {
-                Ok(body) => match decode_transport_body(&body) {
-                    Ok(Some(pkt)) if pkt.kind == "relay" => {
-                        self.handle_session_payload(&pkt.data);
-                        self.drain_and_send(
+                        if last_clip_poll.elapsed() >= Duration::from_millis(800) {
+                            last_clip_poll = Instant::now();
+                            let (should_poll, prev_recv, prev_sent) = {
+                                let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                                (
+                                    guard.login_acknowledged && guard.clipboard.auto_sync_system,
+                                    guard.clipboard.updates_received,
+                                    guard.clipboard.updates_sent,
+                                )
+                            };
+                            if should_poll {
+                                if let Some(sys_clip) = get_linux_system_clipboard() {
+                                    if !sys_clip.is_empty() {
+                                        let mut guard =
+                                            self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                                        if guard.login_acknowledged
+                                            && guard.clipboard.auto_sync_system
+                                            && guard.clipboard.updates_received == prev_recv
+                                            && guard.clipboard.updates_sent == prev_sent
+                                            && !clipboard_text_eq(
+                                                &sys_clip,
+                                                &guard.clipboard.local_text,
+                                            )
+                                            && !clipboard_text_eq(
+                                                &sys_clip,
+                                                &guard.clipboard.remote_text,
+                                            )
+                                        {
+                                            guard.clipboard.local_text = sys_clip.clone();
+                                            guard.clipboard.updates_sent += 1;
+                                            if let Ok((payload, unicode_bytes)) =
+                                                encode_clipboard_for_remote(&sys_clip)
+                                            {
+                                                let _ = Self::dispatch_payload(
+                                                    &mut guard,
+                                                    &payload,
+                                                    unicode_bytes,
+                                                    None,
+                                                );
+                                            }
+                                            Self::sync_state_fields(&mut guard);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        if let Err(err) = self.drain_and_send(
                             &mut relay,
                             &route,
                             &mut held_keys,
                             &mut held_buttons,
                             &mut was_logged_in,
                             &mut last_cipher,
-                        );
-                    }
-                    Ok(_) => {}
-                    Err(e) => {
-                        if self.generation.load(Ordering::SeqCst) == gen {
-                            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                            guard.state.error = Some(e);
-                            Self::sync_state_fields(&mut guard);
+                        ) {
+                            disconnect_err = Some(err);
+                            break;
                         }
-                        break;
+                        if was_logged_in {
+                            was_ever_connected = true;
+                            retry_attempt = 0;
+                        }
+
+                        match relay.receive_body() {
+                            Ok(body) => match decode_transport_body(&body) {
+                                Ok(Some(pkt)) if pkt.kind == "relay" => {
+                                    self.handle_session_payload(&pkt.data);
+                                    if !self.is_active(gen) {
+                                        break;
+                                    }
+                                    if let Err(err) = self.drain_and_send(
+                                        &mut relay,
+                                        &route,
+                                        &mut held_keys,
+                                        &mut held_buttons,
+                                        &mut was_logged_in,
+                                        &mut last_cipher,
+                                    ) {
+                                        disconnect_err = Some(err);
+                                        break;
+                                    }
+                                    if was_logged_in {
+                                        was_ever_connected = true;
+                                        retry_attempt = 0;
+                                    }
+                                }
+                                Ok(_) => {}
+                                Err(e) => {
+                                    disconnect_err = Some(e);
+                                    break;
+                                }
+                            },
+                            Err(err) => {
+                                if err.starts_with("TimeoutError") {
+                                    continue;
+                                }
+                                disconnect_err = Some(err);
+                                break;
+                            }
+                        }
                     }
-                },
+
+                    for vk in held_keys {
+                        if let Ok(pkt) = keyboard(vk, false, false) {
+                            let wire_pkt = if let Some(ref mut cipher) = last_cipher {
+                                cipher.seal(&pkt, false)
+                            } else {
+                                pkt
+                            };
+                            let _ = relay.send_relay(
+                                &wire_pkt,
+                                &route.public_ip,
+                                route.tcp_port,
+                                false,
+                            );
+                        }
+                    }
+                    for button in held_buttons {
+                        if let Ok(pkt) = mouse_button(&button, false) {
+                            let wire_pkt = if let Some(ref mut cipher) = last_cipher {
+                                cipher.seal(&pkt, false)
+                            } else {
+                                pkt
+                            };
+                            let _ = relay.send_relay(
+                                &wire_pkt,
+                                &route.public_ip,
+                                route.tcp_port,
+                                false,
+                            );
+                        }
+                    }
+                    if was_logged_in {
+                        let wire_19 = if let Some(ref mut cipher) = last_cipher {
+                            cipher.seal(b"19", false)
+                        } else {
+                            b"19".to_vec()
+                        };
+                        let _ = relay.send_relay(&wire_19, &route.public_ip, route.tcp_port, false);
+                    }
+                    relay.close();
+                    if let Some(ref mut reg) = reg_opt {
+                        reg.close();
+                    }
+                }
                 Err(err) => {
-                    if err.starts_with("TimeoutError") {
-                        continue;
-                    }
-                    if self.is_active(gen) {
-                        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                        guard.state.error = Some(err.clone());
-                        guard.state.last_message = err;
-                        Self::sync_state_fields(&mut guard);
-                    }
-                    break;
+                    disconnect_err = Some(err);
                 }
             }
-        }
 
-        for vk in held_keys {
-            if let Ok(pkt) = keyboard(vk, false, false) {
-                let wire_pkt = if let Some(ref mut cipher) = last_cipher {
-                    cipher.seal(&pkt, false)
-                } else {
-                    pkt
-                };
-                let _ = relay.send_relay(&wire_pkt, &route.public_ip, route.tcp_port, false);
+            if !self.is_active(gen) {
+                self.connected_flag.store(false, Ordering::Relaxed);
+                if self.generation.load(Ordering::SeqCst) == gen {
+                    let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.state.state = "disconnected".to_string();
+                    guard.state.reconnecting = false;
+                    guard.state.reconnect_attempt = 0;
+                    guard.state.reconnect_max_attempts = 0;
+                    Self::sync_state_fields(&mut guard);
+                    self.notify_frame_version(0);
+                }
+                return;
             }
-        }
-        for button in held_buttons {
-            if let Ok(pkt) = mouse_button(&button, false) {
-                let wire_pkt = if let Some(ref mut cipher) = last_cipher {
-                    cipher.seal(&pkt, false)
-                } else {
-                    pkt
-                };
-                let _ = relay.send_relay(&wire_pkt, &route.public_ip, route.tcp_port, false);
-            }
-        }
-        if was_logged_in {
-            let wire_19 = if let Some(ref mut cipher) = last_cipher {
-                cipher.seal(b"19", false)
-            } else {
-                b"19".to_vec()
+
+            let err_msg =
+                disconnect_err.unwrap_or_else(|| "EOFError: server closed transport".to_string());
+            let reason = classify_disconnect_error(&err_msg);
+            let policy = {
+                let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                guard.reconnect_policy
             };
-            let _ = relay.send_relay(&wire_19, &route.public_ip, route.tcp_port, false);
-        }
-        relay.close();
-        if let Some(ref mut reg) = reg_opt {
-            reg.close();
-        }
+            let next_attempt = retry_attempt.saturating_add(1);
 
-        if self.generation.load(Ordering::SeqCst) == gen {
-            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            guard.state.state = "disconnected".to_string();
-            Self::sync_state_fields(&mut guard);
-            self.notify_frame_version(0);
+            if let Some((allowed_max, delay)) =
+                policy.should_retry(&reason, was_ever_connected, next_attempt)
+            {
+                retry_attempt = next_attempt;
+                self.connected_flag.store(false, Ordering::Relaxed);
+                {
+                    let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.login_acknowledged = false;
+                    guard.outbound_queue.clear();
+                    Self::reset_h264_session_state(&mut guard);
+                    guard.e2e = crate::e2e::E2eNegotiationState::Disabled;
+                    guard.files.reset_for_new_session();
+                    guard.audio.clear();
+                    guard.state.state = "connecting".to_string();
+                    guard.state.reconnecting = true;
+                    guard.state.reconnect_attempt = next_attempt;
+                    guard.state.reconnect_max_attempts = allowed_max;
+                    guard.state.error = None;
+                    guard.state.last_message = format!(
+                        "Connection lost ({}). Reconnecting ({}/{})...",
+                        err_msg, next_attempt, allowed_max
+                    );
+                    Self::sync_state_fields(&mut guard);
+                }
+                if !self.wait_interruptible(gen, delay) {
+                    if self.generation.load(Ordering::SeqCst) == gen {
+                        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.state.state = "disconnected".to_string();
+                        guard.state.reconnecting = false;
+                        guard.state.reconnect_attempt = 0;
+                        guard.state.reconnect_max_attempts = 0;
+                        Self::sync_state_fields(&mut guard);
+                        self.notify_frame_version(0);
+                    }
+                    return;
+                }
+                continue;
+            }
+
+            self.connected_flag.store(false, Ordering::Relaxed);
+            if self.generation.load(Ordering::SeqCst) == gen {
+                let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                guard.login_acknowledged = false;
+                guard.outbound_queue.clear();
+                Self::reset_h264_session_state(&mut guard);
+                guard.e2e = crate::e2e::E2eNegotiationState::Disabled;
+                guard.state.state = "disconnected".to_string();
+                guard.state.reconnecting = false;
+                guard.state.reconnect_attempt = 0;
+                guard.state.reconnect_max_attempts = 0;
+                guard.state.error = Some(err_msg.clone());
+                guard.state.last_message = err_msg;
+                Self::sync_state_fields(&mut guard);
+                self.notify_frame_version(0);
+            }
+            return;
         }
     }
 
@@ -3460,5 +3770,168 @@ mod tests {
         assert_eq!(creds.saved_remotes.len(), 1);
         assert_eq!(creds.saved_remotes[0].partner_id, "211840242");
         let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_classify_openssl_unexpected_eof_and_transport_errors() {
+        let openssl_eof = std::io::Error::other(
+            "error:0A000126:SSL routines::unexpected eof while reading:ssl/record/rec_layer_s3.c:697:",
+        );
+        assert!(is_unexpected_eof_error(&openssl_eof));
+        assert_eq!(
+            classify_transport_read_error(&openssl_eof),
+            "EOFError: server closed transport"
+        );
+
+        let reset = std::io::Error::new(std::io::ErrorKind::ConnectionReset, "peer reset");
+        assert!(is_unexpected_eof_error(&reset));
+        assert_eq!(
+            classify_transport_read_error(&reset),
+            "EOFError: server closed transport"
+        );
+
+        let timeout = std::io::Error::new(std::io::ErrorKind::TimedOut, "timed out");
+        assert!(!is_unexpected_eof_error(&timeout));
+        assert_eq!(
+            classify_transport_read_error(&timeout),
+            "TimeoutError: transport deadline"
+        );
+
+        let other = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied");
+        assert!(!is_unexpected_eof_error(&other));
+        assert!(classify_transport_read_error(&other).starts_with("read error:"));
+    }
+
+    #[test]
+    fn test_reconnect_policy_decisions_and_backoff() {
+        let policy = ReconnectPolicy {
+            max_attempts: 5,
+            initial_connect_max_attempts: 2,
+            initial_delay: Duration::from_secs(1),
+            max_delay: Duration::from_secs(8),
+        };
+        assert_eq!(policy.delay_for_attempt(1), Duration::from_secs(1));
+        assert_eq!(policy.delay_for_attempt(2), Duration::from_secs(2));
+        assert_eq!(policy.delay_for_attempt(3), Duration::from_secs(4));
+        assert_eq!(policy.delay_for_attempt(4), Duration::from_secs(8));
+        assert_eq!(policy.delay_for_attempt(5), Duration::from_secs(8));
+
+        let eof = classify_disconnect_error("EOFError: server closed transport");
+        assert!(matches!(eof, DisconnectReason::TransientTransport(_)));
+        assert_eq!(
+            policy.should_retry(&eof, false, 1),
+            Some((2, Duration::from_secs(1)))
+        );
+        assert_eq!(
+            policy.should_retry(&eof, false, 2),
+            Some((2, Duration::from_secs(2)))
+        );
+        assert_eq!(policy.should_retry(&eof, false, 3), None);
+        assert_eq!(
+            policy.should_retry(&eof, true, 5),
+            Some((5, Duration::from_secs(8)))
+        );
+        assert_eq!(policy.should_retry(&eof, true, 6), None);
+
+        let wrong_pw = classify_disconnect_error("Sai mật khẩu (Wrong Password)");
+        assert!(matches!(
+            wrong_pw,
+            DisconnectReason::TerminalAuthOrReject(_)
+        ));
+        assert_eq!(policy.should_retry(&wrong_pw, true, 1), None);
+
+        let rejected = classify_disconnect_error("Đối tác đã từ chối hoặc ngắt kết nối");
+        assert!(matches!(
+            rejected,
+            DisconnectReason::TerminalAuthOrReject(_)
+        ));
+        assert_eq!(policy.should_retry(&rejected, true, 1), None);
+
+        let e2e_err =
+            classify_disconnect_error("Host did not provide required E2E handshake answer");
+        assert!(matches!(e2e_err, DisconnectReason::TerminalSecurity(_)));
+        assert_eq!(policy.should_retry(&e2e_err, true, 1), None);
+
+        let offline = classify_disconnect_error("Đối tác không online hoặc ID không tồn tại");
+        assert!(matches!(offline, DisconnectReason::PartnerOffline(_)));
+        assert_eq!(policy.should_retry(&offline, false, 1), None);
+        assert_eq!(
+            policy.should_retry(&offline, true, 1),
+            Some((5, Duration::from_secs(1)))
+        );
+    }
+
+    #[test]
+    fn test_auto_reconnect_recovers_after_abrupt_loopback_drop() {
+        use std::net::TcpListener;
+        use std::sync::atomic::AtomicUsize;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let accepted_srv = accepted.clone();
+
+        let server_thread = thread::spawn(move || {
+            let login_reply = encode_byte_array_fields(&[
+                &[0u8][..],
+                &800i32.to_le_bytes()[..],
+                &600i32.to_le_bytes()[..],
+                &[][..],
+            ])
+            .unwrap();
+            let frame = encode_relay_frame(&login_reply, "127.0.0.1", port, 0).unwrap();
+
+            for attempt in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                accepted_srv.fetch_add(1, Ordering::SeqCst);
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut len_buf = [0u8; 4];
+                if stream.read_exact(&mut len_buf).is_ok() {
+                    let sz = u32::from_le_bytes(len_buf) as usize;
+                    let mut body = vec![0u8; sz.min(65536)];
+                    let _ = stream.read_exact(&mut body);
+                }
+                let _ = stream.write_all(&frame);
+                let _ = stream.flush();
+                if attempt == 0 {
+                    thread::sleep(Duration::from_millis(80));
+                    drop(stream);
+                } else {
+                    thread::sleep(Duration::from_millis(500));
+                }
+            }
+        });
+
+        let session = ControlSession::new();
+        session.set_reconnect_policy(ReconnectPolicy {
+            max_attempts: 4,
+            initial_connect_max_attempts: 2,
+            initial_delay: Duration::from_millis(50),
+            max_delay: Duration::from_millis(100),
+        });
+        let target = format!("127.0.0.1:{}", port);
+        session
+            .start_connect_with_remember(&target, "1234", false)
+            .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            let snap = session.snapshot();
+            if accepted.load(Ordering::SeqCst) >= 2
+                && snap.state == "connected"
+                && !snap.reconnecting
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+
+        let snap = session.snapshot();
+        assert_eq!(accepted.load(Ordering::SeqCst), 2);
+        assert_eq!(snap.state, "connected");
+        assert!(!snap.reconnecting);
+        assert_eq!(snap.reconnect_attempt, 0);
+        session.disconnect();
+        let _ = server_thread.join();
     }
 }

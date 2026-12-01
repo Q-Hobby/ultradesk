@@ -205,6 +205,17 @@ export class UltraDeskSessionFacade {
     this.ipc.notifyHostIfNotDispatching('SetToolbarCollapsed', next);
   }
 
+  setMinimizeToTray(enabled: boolean, persist = true): void {
+    const next = Boolean(enabled);
+    this.store.minimizeToTray.set(next);
+    if (persist && this.prefsHydrated) {
+      void this.http
+        .postJson('/preferences', { minimize_to_tray: next }, this.store.t('err_failed'))
+        .catch(() => undefined);
+    }
+    this.ipc.notifyHostIfNotDispatching('SetMinimizeToTray', next);
+  }
+
   setTheme(mode: string, persist = true, hourOverride: number | null = null): void {
     const cleanMode: ThemeMode = isValidThemeMode(mode) ? mode : 'auto-time';
     const active = resolveActiveTheme(cleanMode, hourOverride, this.osPrefersLight());
@@ -891,6 +902,7 @@ export class UltraDeskSessionFacade {
 
       if (!this.serverPrefsApplied) {
         this.serverPrefsApplied = true;
+        this.store.minimizeToTray.set(s.saved_minimize_to_tray);
         const urlParams = new URLSearchParams(window.location.search);
         if (
           !urlParams.get('theme') &&

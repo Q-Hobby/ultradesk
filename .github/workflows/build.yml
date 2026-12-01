@@ -76,6 +76,14 @@ jobs:
       - name: Run tests
         run: cargo test --release
 
+      - name: Verify Windows MSI packaging
+        shell: pwsh
+        run: |
+          if (-not (Get-Command wix -ErrorAction SilentlyContinue)) {
+            dotnet tool install --global wix --version 5.0.2
+          }
+          pwsh -File packaging/windows/package-windows-msi.ps1 -Target x86_64-pc-windows-msvc -Arch x86_64 -Version v1.1.1
+
   web-lint:
     name: Web UI lint and typecheck
     runs-on: ubuntu-latest

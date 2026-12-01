@@ -1,0 +1,76 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package
+    Name="UltraDesk"
+    Manufacturer="UltraDesk"
+    Version="$(var.ProductVersion)"
+    UpgradeCode="8D4E2B6C-5F39-4E12-9A7B-1C8E4F2A9D31"
+    Scope="perMachine"
+    Compressed="yes">
+
+    <SummaryInformation
+      Description="UltraDesk Remote Desktop Client and Host"
+      Manufacturer="UltraDesk" />
+
+    <MajorUpgrade
+      DowngradeErrorMessage="A newer version of [ProductName] is already installed."
+      AllowSameVersionUpgrades="yes" />
+
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+
+    <Icon Id="UltraDeskIcon.ico" SourceFile="$(var.IconPath)" />
+    <Property Id="ARPPRODUCTICON" Value="UltraDeskIcon.ico" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/dtrh95/ultradesk" />
+    <Property Id="ARPHELPLINK" Value="https://github.com/dtrh95/ultradesk/issues" />
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="UltraDesk" />
+    </StandardDirectory>
+
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Directory Id="ApplicationProgramsFolder" Name="UltraDesk" />
+    </StandardDirectory>
+
+    <StandardDirectory Id="DesktopFolder" />
+
+    <Feature Id="MainApplication" Title="UltraDesk" Level="1">
+      <ComponentGroupRef Id="AppFiles" />
+    </Feature>
+
+    <ComponentGroup Id="AppFiles" Directory="INSTALLFOLDER">
+      <Component Id="MainExecutable" Guid="*">
+        <File Id="UltraDeskExe" Source="$(var.StageDir)\ultradesk-rust.exe" KeyPath="yes">
+          <Shortcut
+            Id="StartMenuShortcut"
+            Directory="ApplicationProgramsFolder"
+            Name="UltraDesk"
+            Description="UltraDesk Remote Desktop Client and Host"
+            WorkingDirectory="INSTALLFOLDER"
+            Icon="UltraDeskIcon.ico"
+            IconIndex="0"
+            Advertise="yes" />
+          <Shortcut
+            Id="DesktopShortcut"
+            Directory="DesktopFolder"
+            Name="UltraDesk"
+            Description="UltraDesk Remote Desktop Client and Host"
+            WorkingDirectory="INSTALLFOLDER"
+            Icon="UltraDeskIcon.ico"
+            IconIndex="0"
+            Advertise="yes" />
+        </File>
+      </Component>
+      <Component Id="ViewerHtmlAsset" Guid="*">
+        <File Id="ViewerHtml" Source="$(var.StageDir)\viewer.html" KeyPath="yes" />
+      </Component>
+      <Component Id="ZstdDictAsset" Guid="*">
+        <File Id="ZstdDict" Source="$(var.StageDir)\8bit.dat" KeyPath="yes" />
+      </Component>
+      <Component Id="LicenseFile" Guid="*">
+        <File Id="LicenseTxt" Source="$(var.StageDir)\LICENSE" KeyPath="yes" />
+      </Component>
+      <Component Id="ThirdPartyNoticesFile" Guid="*">
+        <File Id="ThirdPartyNotices" Source="$(var.StageDir)\THIRD_PARTY_NOTICES.md" KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+  </Package>
+</Wix>
